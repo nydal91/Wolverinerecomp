@@ -1,0 +1,161 @@
+From 3cdd33730eaad116c15830237d937e70e4dc7140 Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Wed, 18 Nov 2026 23:50:44 +0100
+Subject: [PATCH 3/7] feat(libSceAgcDriver): let faulted BDA stores land in
+ writable mirrors
+
+APS5_MIRROR_BDA_WRITES=1 (opt-in): a GPU store that faults on a mirror or copy (BDA Permission) records its guest address (NoteBdaStoreFault); later addressable builds add a 64 KiB window around each faulted address to the build's writes, so the BDA write overlay grants Write to the window alone, the store lands in the writable mirror/copy, and the existing write-back stores it to guest memory. Further faults widen coverage.
+
+Fixes Marvel's Wolverine (PPSA03671 v01.001.005) spinning forever on dropped feedback-counter stores into an unaligned 1.1 GiB registered view at frame ~512. Granting whole served ranges instead exhausted host memory through multi-GiB heap-mirror reference copies; the window keeps references and diffs at 64 KiB.
+---
+ .../Graphics/include/GuestBufferMemory.hpp    |  5 ++
+ .../Graphics/src/BdaResources.cpp             |  2 +
+ .../Graphics/src/GuestBufferMemory.cpp        | 56 +++++++++++++++++++
+ .../changes/wolverine-mirror-bda-writes.md    |  5 ++
+ 4 files changed, 68 insertions(+)
+ create mode 100644 docs/dev/debt/changes/wolverine-mirror-bda-writes.md
+
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+index 79691576d5..4c96ed2d3f 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+@@ -603,6 +603,7 @@ private:
+     // the barriers that order them after earlier recorded writes and before the shaders reading them.
+     void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+     void takeHeapReferences();
++    void noteMirrorBdaWrites();
+     void releaseHeapReferences() noexcept;
+     Context context;
+     bool stagingAllowed = false;
+@@ -642,6 +643,10 @@ private:
+     mutable std::uint64_t directWritesGeneration = 0;
+ };
+ 
++// Records a guest address a GPU store faulted on (BDA Permission); with APS5_MIRROR_BDA_WRITES the
++// mirror or copy region holding it takes GPU stores in later builds.
++void NoteBdaStoreFault(std::uint64_t address);
++
+ }
+ 
+ #endif
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/BdaResources.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/BdaResources.cpp
+index 26e33d7c95..ddbc9d4cdc 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/BdaResources.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/BdaResources.cpp
+@@ -1,4 +1,5 @@
+ #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
++#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+ #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+ #include "ImageTableAbi.hpp"
+@@ -523,6 +524,7 @@ void BdaResources::checkFault(const BdaResources& record) const {
+         throw std::runtime_error(message.str());
+     }
+     message << "BDA access failed: address=0x" << std::hex << report.address << " instruction=0x" << report.instruction << std::dec << " bytes=" << report.bytes << " stage=" << report.stage << " reason=" << static_cast<std::uint32_t>(report.reason);
++    if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::Permission) NoteBdaStoreFault(report.address);
+     if (report.reason == ShaderRecompiler::BdaAbi::FaultReason::Permission && table != nullptr) {
+         const auto bytes = table->Bytes();
+         ShaderRecompiler::BdaAbi::Header header{};
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+index 281c3827a0..f9104eb0ea 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+@@ -5731,6 +5731,24 @@ const GuestBufferMemory::Region* GuestBufferMemory::owner(std::uint64_t address,
+     return own;
+ }
+ 
++static std::mutex bdaStoreFaultsMutex;
++static std::vector<std::uint64_t> bdaStoreFaults;
++
++void NoteBdaStoreFault(std::uint64_t address) {
++    std::lock_guard lock(bdaStoreFaultsMutex);
++    if (std::find(bdaStoreFaults.begin(), bdaStoreFaults.end(), address) == bdaStoreFaults.end()) bdaStoreFaults.push_back(address);
++}
++
++static void bdaStoreFaultWindows(std::uint64_t begin, std::uint64_t end, std::vector<std::pair<std::uint64_t, std::uint64_t>>& out) {
++    std::lock_guard lock(bdaStoreFaultsMutex);
++    for (const auto address : bdaStoreFaults) {
++        if (address < begin || address >= end) continue;
++        const auto windowBegin = std::max(begin, address & ~std::uint64_t{0xffff});
++        const auto windowEnd = std::min(end, windowBegin + 0x10000);
++        out.emplace_back(windowBegin, windowEnd);
++    }
++}
++
+ namespace {
+ 
+ bool bdaStagingEnabled() {
+@@ -5738,6 +5756,14 @@ bool bdaStagingEnabled() {
+     return !disabled;
+ }
+ 
++// APS5_MIRROR_BDA_WRITES=1: a GPU store that faulted on a mirror or copy (BDA Permission) gets a
++// 64 KiB window around its address in later builds, where the mirror or copy takes the store and
++// writes it back; further faults widen the coverage.
++bool mirrorBdaWritesEnabled() {
++    static const bool enabled = std::getenv("APS5_MIRROR_BDA_WRITES") != nullptr;
++    return enabled;
++}
++
+ template<typename Regions>
+ bool mirrorOverlaps(const Regions& base, std::uint64_t begin, std::uint64_t end) {
+     auto found = std::upper_bound(base.begin(), base.end(), begin, [](std::uint64_t value, const auto& region) { return value < region.begin; });
+@@ -6914,6 +6940,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
+     if (addressable) StoreDepthExpandWrites(context);
+     if (heapsEnd > heapsBegin) StorageTexture::PublishShadowsOnly(heapsBegin, static_cast<std::size_t>(heapsEnd - heapsBegin), PublishScope::Whole, "address-based heaps");
+     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
++    if (addressable && mirrorBdaWritesEnabled()) noteMirrorBdaWrites();
+     takeHeapReferences();
+     ResidentBuffer::FlushChanged(context);
+     if (!profile) return;
+@@ -7779,6 +7806,35 @@ void GuestBufferMemory::releaseHeapReferences() noexcept {
+     heapReadbacks.clear();
+ }
+ 
++void GuestBufferMemory::noteMirrorBdaWrites() {
++    static std::mutex tracedMutex;
++    static std::set<std::pair<std::uint64_t, std::uint64_t>> traced;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> windows;
++    const auto note = [&](const Region& region) {
++        if (region.direct != nullptr || !region.writable) return;
++        if (region.mirror != nullptr) {
++            if (!region.mirror->writable) return;
++        } else if (region.buffer == nullptr) return;
++        const auto end = servedEnd(region);
++        if (end <= region.begin) return;
++        windows.clear();
++        bdaStoreFaultWindows(region.begin, end, windows);
++        for (const auto& window : windows) {
++            const auto covered = std::any_of(writes.begin(), writes.end(), [&](const auto& written) { return written.first <= window.first && written.second >= window.second; });
++            if (!covered) writes.emplace_back(window.first, window.second);
++            std::lock_guard lock(tracedMutex);
++            if (traced.emplace(window.first, window.second).second) {
++                const char* backing = region.mirror == nullptr ? "copy" : region.mirror->heap ? "heap mirror" : "image mirror";
++                std::fprintf(stderr, "[bda] faulted range 0x%llx+0x%llx takes GPU stores (%s, sparse %d)\n", static_cast<unsigned long long>(window.first), static_cast<unsigned long long>(window.second - window.first), backing, region.mirror != nullptr && region.mirror->sparse ? 1 : region.sparse ? 1 : 0);
++            }
++        }
++    };
++    for (const auto& region : regions) note(region);
++    if (space != nullptr) {
++        for (const auto& region : space->base) note(region);
++    }
++}
++
+ void GuestBufferMemory::takeHeapReferences() {
+     releaseHeapReferences();
+     for (const auto& [begin, end] : mergeWrites(writes)) {
+diff --git a/docs/dev/debt/changes/wolverine-mirror-bda-writes.md b/docs/dev/debt/changes/wolverine-mirror-bda-writes.md
+new file mode 100644
+index 0000000000..04d2c7f9bf
+--- /dev/null
++++ b/docs/dev/debt/changes/wolverine-mirror-bda-writes.md
+@@ -0,0 +1,5 @@
++# libSceAgcDriver
++
++## add Opt-in draw paths
++
++- [Faulted ranges take BDA stores](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`APS5_MIRROR_BDA_WRITES`) - opt-in. By default a GPU store through a FLAT/GLOBAL address or a GPU-selected descriptor reaches only ranges imported in place (`addressWritable`); one that hits a mirror-served or copied range records a Permission fault and is dropped, which hangs a title that spins on the value the store should have written (Marvel's Wolverine PPSA03671 v01.001.005 waits on two 4-byte feedback stores at the head of a 1.1 GiB descriptor view into a 2.5 GiB registered heap whose unaligned view base no import rule can cover). With the setting, a Permission fault records its guest address (`NoteBdaStoreFault` from `BdaResources::checkFault`), and in later addressable builds each writable mirror or copy region holding a recorded address adds a 64 KiB window around that address (clamped to its served range) to the build's writes: the BDA table's write overlay grants Write to the window alone, the store lands in the mirror or copy, and the existing write-back (shadow diff for image mirrors, heap references for heap mirrors, uploaded-snapshot diff for copies) stores it to guest memory at completion; the pending-write notes cover the window like a descriptor write. A store outside every window still faults and widens the coverage on the next build. Only faulted windows are granted: granting every writable mirror's whole served range at once exhausted the host memory through the heap-mirror reference copies of multi-GiB registered heaps before the first present, and a single faulted 2.5 GiB heap's whole-range reference thrashed a 16 GB host. The first faulted dispatch still loses its stores (the title must dispatch again); a store into a range the guest registered read-only still faults. Console equivalence is unmeasured.
+\ No newline at end of file
+-- 
+2.53.0.697.g625c4fb2daa
+

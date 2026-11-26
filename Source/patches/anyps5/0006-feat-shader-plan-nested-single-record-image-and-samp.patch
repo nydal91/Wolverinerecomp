@@ -1,0 +1,190 @@
+From f6f17a6106a8f351d6dcf0f1d15a8e14c2a06964 Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Thu, 19 Nov 2026 11:25:51 +0100
+Subject: [PATCH 6/7] feat(shader): plan nested single-record image and sampler
+ columns
+
+A nested table child read at an immediate offset now binds one record
+(stride 4, key 0, no key domain) for T# and S#; direct single-record
+columns stay refused. Every use of the loaded V# must be a scalar read;
+a child read that also feeds a consumer no column plans keeps its
+original handle, and planning-only marking requires the whole
+memory-index user set planned and non-retained. Parent columns are
+deduped, and the materializer's sampler hasIndirect matches the image
+logic for nested heap sources.
+
+Marvel's Wolverine (PPSA03671) compute shader 0x11d049aa00 previously
+refused with 'GetSamplerResource dword 0 is not a valid runtime value';
+it now compiles and the intro renders past the old failure to frame
+~1006 on RADV. Focused image-table/sampler execution tests (54) match
+main with the Khronos validation layer: identical results, zero VUID
+errors; the one failure (image_table_packed_guards) is pre-existing on
+this host. Console equivalence unmeasured; debt fragment records the
+changed nested-image-tables entry.
+---
+ .../Optimization/src/ResourceMaterializer.cpp |  5 +-
+ .../Optimization/src/ResourceTracker.cpp      | 69 ++++++++++++-------
+ .../wolverine-nested-sampler-columns.md       |  5 ++
+ 3 files changed, 53 insertions(+), 26 deletions(-)
+ create mode 100644 docs/dev/debt/changes/wolverine-nested-sampler-columns.md
+
+diff --git a/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp b/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
+index 86e0e5a25e..9850ba8584 100644
+--- a/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
++++ b/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
+@@ -781,7 +781,10 @@ public:
+         for (const auto& sampler : plan.info.samplers) {
+             if (sampler.table != NoTable) {
+                 count = std::max(count, sampler.table + 1u);
+-                if (sampler.source < plan.descriptorSources.size() && plan.descriptorSources[sampler.source].tableColumn.has_value() && plan.descriptorSources[sampler.source].tableColumn->indirect) hasIndirect = true;
++                if (sampler.source < plan.descriptorSources.size() && plan.descriptorSources[sampler.source].tableColumn.has_value()) {
++                    const auto& column = *plan.descriptorSources[sampler.source].tableColumn;
++                    hasIndirect |= column.indirect || plan.descriptorSources.at(column.heapSource).tableColumn.has_value();
++                }
+             }
+         }
+         if (count == 0u) {
+diff --git a/core/shader/recompiler/Optimization/src/ResourceTracker.cpp b/core/shader/recompiler/Optimization/src/ResourceTracker.cpp
+index 472ab6b030..1c8a8d5816 100644
+--- a/core/shader/recompiler/Optimization/src/ResourceTracker.cpp
++++ b/core/shader/recompiler/Optimization/src/ResourceTracker.cpp
+@@ -212,9 +212,11 @@ public:
+         for (const auto& plan : m_tableColumns) {
+             const auto& column = *m_sources[plan.source].tableColumn;
+             IrValue* offset = column.selected ? &m_builder.Constant(column.addend) : plan.offset;
+-            for (std::uint32_t argument = 0; argument < plan.handle->ArgumentCount(); argument++) {
+-                const auto value = plan.parentPointer != nullptr && (argument == 1u || argument == 2u) ? plan.parentPointer->Argument(argument - 1u) : offset;
+-                plan.handle->ReplaceArgument(argument, value);
++            if (m_retainedTableHandles.find(plan.handle) == m_retainedTableHandles.end()) {
++                for (std::uint32_t argument = 0; argument < plan.handle->ArgumentCount(); argument++) {
++                    const auto value = plan.parentPointer != nullptr && (argument == 1u || argument == 2u) ? plan.parentPointer->Argument(argument - 1u) : offset;
++                    plan.handle->ReplaceArgument(argument, value);
++                }
+             }
+             KeepSourceAlive(*plan.handle, m_sources[column.heapSource], referenced);
+             if (column.selected) {
+@@ -895,7 +897,10 @@ private:
+         if (address && immediateU32(offset, descriptorOffset)) {
+             return TryMakeIndirectColumn(handle, *heapHandle, sampler, words, descriptorOffset, first, plan);
+         }
+-        if (!MatchAffineOffset(offset, key, stride, addend)) {
++        const bool singleRecord = !address && immediateU32(offset, addend);
++        if (singleRecord) {
++            stride = 4u;
++        } else if (!MatchAffineOffset(offset, key, stride, addend)) {
+             if (!MatchMaskedOffset(offset, key, stride) && (address || !MatchFirstLaneOffset(offset, key, stride))) {
+                 return false;
+             }
+@@ -904,27 +909,28 @@ private:
+         DescriptorSource heapSource;
+         std::uint32_t heapIndex = 0;
+         if (!MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) {
+-            if (sampler || address || buffer || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
+-            const auto sameHandle = [&](const IrValue* user) {
+-                if (user->Opcode() != handle.Opcode() || user->ArgumentCount() != handle.ArgumentCount()) return false;
+-                for (std::uint32_t argument = 0; argument < handle.ArgumentCount(); argument++) {
+-                    if (user->Argument(argument)->Resolve() != handle.Argument(argument)->Resolve()) return false;
+-                }
+-                return true;
++            const auto sharedRead = [&](const IrValue* use) {
++                std::uint32_t memoryIndex = 0;
++                return ScalarReadMemory(*use, memoryIndex) != nullptr || ScalarAddressMemory(*use, memoryIndex) != nullptr;
+             };
+-            if (!std::ranges::all_of(plan.reads, [&](const IrValue* read) { return std::ranges::all_of(read->Uses(), sameHandle); })) return false;
++            if (address) return false;
++            if (buffer) return false;
++            if (heapHandle->Opcode() != IrOpcode::GetBufferResource) return false;
++            if (!std::ranges::all_of(heapHandle->Uses(), sharedRead)) return false;
++            const TableColumnPlan* existing = FindTableColumn(*heapHandle);
+             TableColumnPlan parent;
+-            if (!TryMakeTableColumn(*heapHandle, false, false, parent, true)) return false;
+-            if (parent.parentPointer == nullptr) return false;
+-            if (!std::ranges::all_of(parent.reads, [&](const IrValue* read) {
+-                return std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
+-                    return user->Opcode() == IrOpcode::GetBufferResource && std::ranges::all_of(user->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); });
+-                });
+-            })) return false;
++            if (existing != nullptr) {
++                parent = *existing;
++            } else {
++                if (!TryMakeTableColumn(*heapHandle, false, false, parent, true)) return false;
++                if (parent.parentPointer == nullptr) return false;
++                m_tableColumns.push_back(parent);
++            }
+             heapIndex = parent.source;
+             heapSource = m_sources[heapIndex];
+             plan.parentPointer = parent.parentPointer;
+-            m_tableColumns.push_back(std::move(parent));
++        } else if (singleRecord) {
++            return false;
+         }
+         TableColumn column;
+         column.heapSource = heapIndex;
+@@ -932,7 +938,7 @@ private:
+         column.addend = addend;
+         column.offset = first;
+         column.dwordCount = words;
+-        column.maxKey = possibleU32UpperBound(key);
++        column.maxKey = singleRecord ? 0u : possibleU32UpperBound(key);
+         column.sampler = sampler;
+         column.address = address;
+         column.buffer = buffer;
+@@ -950,7 +956,7 @@ private:
+                 column.selection = InternSource(selection);
+             }
+         }
+-        const auto domain = masked ? std::optional<KeyDomain>{} : MatchKeyDomain(key);
++        const auto domain = singleRecord || masked ? std::optional<KeyDomain>{} : MatchKeyDomain(key);
+         DescriptorSource columnSource = heapSource;
+         columnSource.tableColumn = column;
+         plan.handle = &handle;
+@@ -2025,12 +2031,24 @@ private:
+                 }
+             }
+         }
++        const auto fullyPlanned = [&](const IrValue* read) {
++            return std::ranges::all_of(read->Uses(), [&](const IrValue* user) { return FindTableColumn(*user) != nullptr; });
++        };
++        for (const auto& plan : m_tableColumns) {
++            const auto& column = *m_sources[plan.source].tableColumn;
++            if (column.buffer && !std::ranges::all_of(plan.handle->Uses(), fullyPlanned)) {
++                m_retainedTableHandles.insert(plan.handle);
++            }
++        }
++        const auto plannedRead = [&](const IrValue* read) {
++            return std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
++                return FindTableColumn(*user) != nullptr && m_retainedTableHandles.find(user) == m_retainedTableHandles.end();
++            });
++        };
+         for (const auto& plan : m_tableColumns) {
+             for (std::size_t index = 0; index < plan.reads.size(); index++) {
+                 const IrValue* read = plan.reads[index];
+-                const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
+-                    return FindTableColumn(*user) != nullptr;
+-                });
++                const bool planned = plannedRead(read) && std::ranges::all_of(m_memoryUsers[plan.memory[index]], plannedRead);
+                 if (planned && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
+                     m_tablePlanningReads.push_back(read);
+                     m_tablePlanningMemory.push_back(plan.memory[index]);
+@@ -2605,6 +2623,7 @@ private:
+     std::unordered_map<std::uint32_t, std::vector<const IrValue*>> m_memoryUsers;
+     bool m_memoryUsersIndexed = false;
+     std::vector<TableColumnPlan> m_tableColumns;
++    std::unordered_set<const IrValue*> m_retainedTableHandles;
+     std::vector<const IrValue*> m_tablePlanningReads;
+     std::vector<std::uint32_t> m_tablePlanningMemory;
+     std::vector<const IrValue*> m_unselectedHandles;
+diff --git a/docs/dev/debt/changes/wolverine-nested-sampler-columns.md b/docs/dev/debt/changes/wolverine-nested-sampler-columns.md
+new file mode 100644
+index 0000000000..cb89c787bf
+--- /dev/null
++++ b/docs/dev/debt/changes/wolverine-nested-sampler-columns.md
+@@ -0,0 +1,5 @@
++# shader
++
++## change [Nested image tables]
++
++- [Nested image tables](../../../core/shader/recompiler/Optimization/src/ResourceTracker.cpp) bind a V# loaded through a pointer from one scalar-buffer record origin, then an indexed T# or an immediate-offset T#/S# (one record, stride 4, key 0, no key domain); direct immediate-offset columns, other origins, non-scalar V# consumers and deeper nesting are refused. A low-pointer Phi may merge it with constants; the GPU looks up the actual pointer and faults if it was not captured. A child read feeding a consumer no column plans keeps its original handle and reads at run time; its memory is planning-only only when every user of that memory index is planned and non-retained. A snapshot scans at most 524288 parent records and holds 1048576 inner key slots; equal V#s share a child snapshot; the map is limited to 32 MiB. Synthetic readback covers #6191's domains. Marvel's Wolverine (PPSA03671) shader 0x11d049aa00 compiles and renders the intro on RADV; console equivalence is unmeasured.
+-- 
+2.53.0.697.g625c4fb2daa
+

@@ -1,0 +1,271 @@
+From ae2bd6d90be952aeae36ed529aa275d360849b9d Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Thu, 19 Nov 2026 06:26:38 +0100
+Subject: [PATCH 4/7] feat(libSceAgcDriver): GPU-readback copy write-back and
+ whole-mirror BDA stores
+
+RecordCopyBacks GPU-copies a writable copy region of at least
+APS5_COPY_READBACK_MIN_KIB into a staging buffer at completion, and WriteBack
+diffs that staging instead of the write-combined copy buffer, so a large
+descriptor write-back no longer reads uncached memory at ~10 MiB/s.
+APS5_TRACE_COPY_BACKS traces the per-range decision; APS5_TRACE_BIGBUF reports
+readback=. The staging prefers cached GTT but falls back to the non-cached VRAM
+aperture when GTT is full, so APS5_HOST_IMPORT_MIB must leave headroom (5000 MiB
+on a 16 GB / 8 GiB-GTT box; 6000 fills it and stalls again).
+
+With APS5_MIRROR_BDA_WRITES, addressWritable now grants Write to the whole
+writable mirror or copy, so a sequential BDA compute store lands instead of
+faulting and dropping its one-shot stores (which hard-recovered the GPU near
+frame 600). noteMirrorBdaWrites still adds 64 KiB fault windows for write-back.
+
+Verified on Marvel's Wolverine (PPSA03671 v01.001.005): the 248 MiB write-back
+runs 110x with readback=1 and no stall, faults=0 and no hard recovery, and the
+intro renders cleanly past frame 572. Debt fragments record the BDA-written
+heap-mirror write-back coverage gap and the readback's GTT-headroom sensitivity.
+---
+ .../Graphics/include/GuestBufferMemory.hpp    |  3 +-
+ .../Graphics/src/GuestBufferMemory.cpp        | 99 ++++++++++++++-----
+ docs/dev/ENVIRONMENT.md                       |  3 +
+ .../wolverine-copy-readback-writeback.md      |  5 +
+ .../changes/wolverine-mirror-bda-writes.md    |  2 +-
+ 5 files changed, 86 insertions(+), 26 deletions(-)
+ create mode 100644 docs/dev/debt/changes/wolverine-copy-readback-writeback.md
+
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+index 4c96ed2d3f..911a4692bc 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+@@ -635,6 +635,7 @@ private:
+     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
+     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> heapReferences;
+     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReadbacks;
++    std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> copyReadbacks;
+     std::vector<std::uint64_t> evictedRanges;
+     // UploadPrepare ran (regions are frozen); `uploaded` once UploadFinish ran.
+     bool prepared = false;
+@@ -643,8 +644,6 @@ private:
+     mutable std::uint64_t directWritesGeneration = 0;
+ };
+ 
+-// Records a guest address a GPU store faulted on (BDA Permission); with APS5_MIRROR_BDA_WRITES the
+-// mirror or copy region holding it takes GPU stores in later builds.
+ void NoteBdaStoreFault(std::uint64_t address);
+ 
+ }
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+index f9104eb0ea..d4e61e0e7e 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+@@ -5756,9 +5756,6 @@ bool bdaStagingEnabled() {
+     return !disabled;
+ }
+ 
+-// APS5_MIRROR_BDA_WRITES=1: a GPU store that faulted on a mirror or copy (BDA Permission) gets a
+-// 64 KiB window around its address in later builds, where the mirror or copy takes the store and
+-// writes it back; further faults widen the coverage.
+ bool mirrorBdaWritesEnabled() {
+     static const bool enabled = std::getenv("APS5_MIRROR_BDA_WRITES") != nullptr;
+     return enabled;
+@@ -6180,6 +6177,14 @@ std::uint64_t gpuCopyLimit() {
+     return limit;
+ }
+ 
++std::uint64_t copyReadbackMinBytes() {
++    static const std::uint64_t bytes = [] {
++        const char* value = std::getenv("APS5_COPY_READBACK_MIN_KIB");
++        return (value != nullptr ? std::strtoull(value, nullptr, 10) : 64ull) << 10u;
++    }();
++    return bytes;
++}
++
+ bool changedCopyBacks(const Context& context) {
+     static const bool disabled = std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr;
+     return !disabled && (context.pushDescriptors || context.bufferDeviceAddress);
+@@ -7345,7 +7350,26 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
+ }
+ 
+ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
+-    if (!uploaded || committed) return;
++    static const bool traceBacks = std::getenv("APS5_TRACE_COPY_BACKS") != nullptr;
++    static std::mutex traceMutex;
++    static std::set<std::tuple<std::uint64_t, std::uint64_t, int>> traced;
++    const auto trace = [&](std::uint64_t begin, std::uint64_t end, int code, const Region* region, std::uint64_t aux) {
++        if (!traceBacks || end - begin < (1u << 20u)) return;
++        std::lock_guard lock(traceMutex);
++        if (!traced.emplace(begin, end, code).second) return;
++        if (region == nullptr) {
++            std::fprintf(stderr, "[copybacks] 0x%llx+0x%llx code=%d aux=0x%llx no owner\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), code, static_cast<unsigned long long>(aux));
++            return;
++        }
++        std::fprintf(stderr, "[copybacks] 0x%llx+0x%llx code=%d aux=0x%llx region 0x%llx+0x%llx direct=%d mirror=%d gpuCopy=%d buffer=%d writable=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), code, static_cast<unsigned long long>(aux), static_cast<unsigned long long>(region->begin), static_cast<unsigned long long>(region->end - region->begin), region->direct != nullptr ? 1 : 0, region->mirror != nullptr ? 1 : 0, region->gpuCopy ? 1 : 0, region->buffer != nullptr ? 1 : 0, region->writable ? 1 : 0);
++    };
++    if (!uploaded || committed) {
++        if (traceBacks) {
++            std::lock_guard lock(traceMutex);
++            if (traced.emplace(0, 0, committed ? 101 : 100).second) std::fprintf(stderr, "[copybacks] early return uploaded=%d committed=%d\n", uploaded ? 1 : 0, committed ? 1 : 0);
++        }
++        return;
++    }
+     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+     // The written ranges, merged: a V# bound twice would otherwise copy the same bytes twice.
+     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+@@ -7363,23 +7387,45 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
+     }
+     for (const auto& [begin, end] : merged) {
+         const auto* found = owner(begin, end);
+-        if (found == nullptr || found->mirror == nullptr || !found->mirror->heap || !found->mirror->writable || found->mirror->resident == nullptr) continue;
++        if (found == nullptr) {
++            trace(begin, end, 0, nullptr, 0);
++            continue;
++        }
+         const auto& region = *found;
+-        {
+-            const auto from = begin;
+-            const auto to = std::min(end, servedEnd(region));
+-            if (from >= to || std::any_of(heapReadbacks.begin(), heapReadbacks.end(), [&](const auto& entry) { return entry.first == from; })) continue;
+-            if (!recording) {
+-                commands = recorder.Commands();
+-                timing = recorder.BeginGpuTiming(StagingCopyBackKey);
+-                RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+-                Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
+-                recording = true;
+-            }
+-            heapReadbacks.emplace_back(from, region.mirror->resident->RecordReadback(commands, from, to - from));
+-            recorder.Keep(heapReadbacks.back().second);
+-            copiedBytes += to - from;
++        const bool heapMirror = region.mirror != nullptr && region.mirror->heap && region.mirror->writable && region.mirror->resident != nullptr;
++        const bool writableCopy = region.direct == nullptr && region.mirror == nullptr && !region.gpuCopy && region.buffer != nullptr && region.writable;
++        if (!heapMirror && !writableCopy) {
++            trace(begin, end, 1, &region, 0);
++            continue;
++        }
++        const auto from = begin;
++        const auto to = heapMirror ? std::min(end, servedEnd(region)) : std::min(end, region.bufferEnd != 0 ? region.bufferEnd : region.end);
++        if (from >= to || (writableCopy && to - from < copyReadbackMinBytes())) {
++            trace(begin, end, from >= to ? 2 : 3, &region, to);
++            continue;
++        }
++        auto& readbacks = heapMirror ? heapReadbacks : copyReadbacks;
++        if (std::any_of(readbacks.begin(), readbacks.end(), [&](const auto& entry) { return entry.first == from; })) {
++            trace(begin, end, 4, &region, 0);
++            continue;
++        }
++        if (!recording) {
++            commands = recorder.Commands();
++            timing = recorder.BeginGpuTiming(StagingCopyBackKey);
++            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
++            Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
++            recording = true;
+         }
++        if (heapMirror) {
++            readbacks.emplace_back(from, region.mirror->resident->RecordReadback(commands, from, to - from));
++        } else {
++            auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(to - from), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
++            CopyBuffer(context, commands, region.buffer->Handle(), from - region.begin, staging->Handle(), 0, to - from);
++            readbacks.emplace_back(from, std::move(staging));
++        }
++        trace(begin, end, heapMirror ? 5 : 6, &region, to - from);
++        recorder.Keep(readbacks.back().second);
++        copiedBytes += to - from;
+     }
+     for (auto& region : regions) {
+         if (!region.gpuCopy || region.copiedBack) continue;
+@@ -7804,6 +7850,7 @@ void GuestBufferMemory::releaseHeapReferences() noexcept {
+     for (auto& reference : heapReferences) ReferenceStorage::Shared().Return(std::move(reference.second));
+     heapReferences.clear();
+     heapReadbacks.clear();
++    copyReadbacks.clear();
+ }
+ 
+ void GuestBufferMemory::noteMirrorBdaWrites() {
+@@ -7935,11 +7982,14 @@ void GuestBufferMemory::WriteBack() {
+         }
+         Require(region.buffer != nullptr && region.writable && end <= region.end, "write-back range exceeds its GPU owner");
+         static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
+-        if (traceBig && end - begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] writeback 0x%llx+0x%llx sparse=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), region.sparse ? 1 : 0);
++        const auto readback = std::find_if(copyReadbacks.begin(), copyReadbacks.end(), [&](const auto& entry) { return entry.first == begin; });
++        if (traceBig && end - begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] writeback 0x%llx+0x%llx sparse=%d readback=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), region.sparse ? 1 : 0, readback != copyReadbacks.end() ? 1 : 0);
+         if (!region.sparse) {
+             const auto first = static_cast<std::size_t>(begin - region.begin);
+             const auto length = static_cast<std::size_t>(end - begin);
+-            storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
++            const auto current = readback != copyReadbacks.end() ? readback->second->Bytes() : region.buffer->Bytes().subspan(first, length);
++            Require(current.size() == length, "copy readback does not match its write-back");
++            storeChanged(begin, current, std::span<const std::byte>(region.uploaded).subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
+             continue;
+         }
+         std::size_t packed = 0;
+@@ -7948,7 +7998,8 @@ void GuestBufferMemory::WriteBack() {
+             const auto to = std::min(last, end);
+             if (from < to) {
+                 const auto length = static_cast<std::size_t>(to - from);
+-                storeChanged(from, region.buffer->Bytes().subspan(static_cast<std::size_t>(from - region.begin), length), std::span<const std::byte>(region.uploaded).subspan(packed + static_cast<std::size_t>(from - first), length), GuestMemory::WriteChangedKeepingGuest);
++                const auto current = readback != copyReadbacks.end() ? readback->second->Bytes().subspan(static_cast<std::size_t>(from - begin), length) : region.buffer->Bytes().subspan(static_cast<std::size_t>(from - region.begin), length);
++                storeChanged(from, current, std::span<const std::byte>(region.uploaded).subspan(packed + static_cast<std::size_t>(from - first), length), GuestMemory::WriteChangedKeepingGuest);
+             }
+             packed += static_cast<std::size_t>(last - first);
+         }
+@@ -8006,7 +8057,9 @@ std::uint64_t GuestBufferMemory::inPlaceEnd(const Region& region) {
+ }
+ 
+ bool GuestBufferMemory::addressWritable(const Region& region) {
+-    return region.direct != nullptr && region.writable;
++    if (region.direct != nullptr && region.writable) return true;
++    if (mirrorBdaWritesEnabled() && region.writable && (region.mirror != nullptr ? region.mirror->writable : region.buffer != nullptr)) return true;
++    return false;
+ }
+ 
+ void GuestBufferMemory::InPlaceReads(std::vector<std::pair<std::uint64_t, std::uint64_t>>& result) const {
+diff --git a/docs/dev/ENVIRONMENT.md b/docs/dev/ENVIRONMENT.md
+index ee648d92e2..459709bade 100644
+--- a/docs/dev/ENVIRONMENT.md
++++ b/docs/dev/ENVIRONMENT.md
+@@ -138,6 +138,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `APS5_COPY_DESTINATION_STRICT` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | refuses a CPU copy whose destination has any pending writer, not only an unsettled one |
+ | `APS5_COPY_HLE_CPU_MAX` | integer | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/BufferCopy.cpp` | 262144 | largest copy in bytes the CPU side of the copy HLE handles |
+ | `APS5_COPY_HLE_GPU_MAX` | integer | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/BufferCopy.cpp` |  | largest copy in bytes the GPU side of the copy HLE handles; unset means no limit |
++| `APS5_COPY_READBACK_MIN_KIB` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 64 | smallest written copy region in KiB that RecordCopyBacks GPU-copies into a staging buffer for write-back; smaller copies diff the copy buffer directly |
+ | `APS5_COPY_READ_TRACKING` | string | `core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp` |  | notes in-place reads of a range; set to 0 to disable, making the CPU copy path require an idle recorder |
+ | `APS5_COPY_SYNC` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | treats any pending writer over a copy's range as needing a wait |
+ | `APS5_COPY_VERIFY` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | verifies a CPU copy's source and destination bytes against the pre-copy values after a sync |
+@@ -248,6 +249,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `APS5_LOG_SYNC` | presence | `core/libs/prx/libSceAgcDriver/Execution/include/AsyncLog.hpp` |  | writes AGC log lines on the calling thread instead of through the asynchronous sink thread |
+ | `APS5_LOOP_GUARD` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | enables the fault buffer that guards shader loops running past their bound |
+ | `APS5_MAX_COMPUTE_SPIRV_WORDS` | integer | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Diagnostics.cpp` | 0 | refuses a recompiled compute shader whose SPIR-V has more words than this before its pipeline is created, naming the shader; with `APS5_SKIP_REFUSED_DISPATCHES` its dispatches are skipped. 0 or unset sets no limit |
++| `APS5_MIRROR_BDA_WRITES` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` |  | lets BDA GPU stores land in writable mirrors and copies: `addressWritable` grants Write to the whole writable region, and faulted addresses also add 64 KiB write-back windows ([debt](debt/libSceAgcDriver.md)) |
+ | `APS5_MIRROR_REFRESH_THREADS` | integer | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` | 3 | number of helper threads that refresh heap mirrors, clamped to 0 through 16 |
+ | `APS5_NO_ADAPTIVE_STAGING` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` |  | stages every element the staging window admits instead of probing each busy element by frame GPU time and keeping it in place when that is faster |
+ | `APS5_NO_ADDRESS_DRAW_REUSE` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | builds every read-only address-based draw anew instead of reusing a build whose bindings all lie in its cached address space |
+@@ -551,6 +553,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
+ | `APS5_TRACE_CAPSYNC` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/WriteEvidence.cpp` |  | prints every unlocked hook wait |
+ | `APS5_TRACE_CONTEXT_STATE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Pm4.cpp` |  | logs context-state operations and the context registers written |
+ | `APS5_TRACE_COPY_BACK` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` |  | logs, per copied-back range, the dwords in which the shader and the CPU changed the same bytes, and whether the CPU's bytes were kept or, with APS5_CHANGED_COPY_ALWAYS, the shader's stored |
++| `APS5_TRACE_COPY_BACKS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp` |  | traces, once per range, why RecordCopyBacks did or did not record a GPU readback for each written copy of at least 1 MiB |
+ | `APS5_TRACE_COPY_HLE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/BufferCopy.cpp` |  | traces the CPU copy HLE's refusals |
+ | `APS5_TRACE_DCC_KEYS` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/DisplayBuffer.cpp` |  | traces stores of uncompressed DCC keys |
+ | `APS5_TRACE_DIR` | string | `core/libs/prx/libSceAgcDriver/Execution/src/PerformanceTrace.cpp` | . | directory for the trace and summary files |
+diff --git a/docs/dev/debt/changes/wolverine-copy-readback-writeback.md b/docs/dev/debt/changes/wolverine-copy-readback-writeback.md
+new file mode 100644
+index 0000000000..3df4c85dc8
+--- /dev/null
++++ b/docs/dev/debt/changes/wolverine-copy-readback-writeback.md
+@@ -0,0 +1,5 @@
++# libSceAgcDriver
++
++## add Functional
++
++- [Copy write-back through a GPU readback](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) - a writable copy region of at least `APS5_COPY_READBACK_MIN_KIB` (64 KiB) is GPU-copied at completion into a staging buffer (`copyReadbacks`) that write-back diffs instead of the copy buffer, so a large descriptor write-back does not read write-combined memory at ~10 MiB/s. The staging uses default `HOST_VISIBLE|HOST_COHERENT` properties: `Context::BufferMemoryType` prefers cached GTT but falls back to the non-cached VRAM aperture when that heap's budget is exhausted, so a high `APS5_HOST_IMPORT_MIB` that fills GTT makes the diff slow again (Wolverine PPSA03671 stalled at frame ~490 at 6000 MiB, fast at 5000). Forcing cached staging or reserving GTT headroom is unimplemented. Console equivalence unmeasured.
+diff --git a/docs/dev/debt/changes/wolverine-mirror-bda-writes.md b/docs/dev/debt/changes/wolverine-mirror-bda-writes.md
+index 04d2c7f9bf..42b4760957 100644
+--- a/docs/dev/debt/changes/wolverine-mirror-bda-writes.md
++++ b/docs/dev/debt/changes/wolverine-mirror-bda-writes.md
+@@ -2,4 +2,4 @@
+ 
+ ## add Opt-in draw paths
+ 
+-- [Faulted ranges take BDA stores](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`APS5_MIRROR_BDA_WRITES`) - opt-in. By default a GPU store through a FLAT/GLOBAL address or a GPU-selected descriptor reaches only ranges imported in place (`addressWritable`); one that hits a mirror-served or copied range records a Permission fault and is dropped, which hangs a title that spins on the value the store should have written (Marvel's Wolverine PPSA03671 v01.001.005 waits on two 4-byte feedback stores at the head of a 1.1 GiB descriptor view into a 2.5 GiB registered heap whose unaligned view base no import rule can cover). With the setting, a Permission fault records its guest address (`NoteBdaStoreFault` from `BdaResources::checkFault`), and in later addressable builds each writable mirror or copy region holding a recorded address adds a 64 KiB window around that address (clamped to its served range) to the build's writes: the BDA table's write overlay grants Write to the window alone, the store lands in the mirror or copy, and the existing write-back (shadow diff for image mirrors, heap references for heap mirrors, uploaded-snapshot diff for copies) stores it to guest memory at completion; the pending-write notes cover the window like a descriptor write. A store outside every window still faults and widens the coverage on the next build. Only faulted windows are granted: granting every writable mirror's whole served range at once exhausted the host memory through the heap-mirror reference copies of multi-GiB registered heaps before the first present, and a single faulted 2.5 GiB heap's whole-range reference thrashed a 16 GB host. The first faulted dispatch still loses its stores (the title must dispatch again); a store into a range the guest registered read-only still faults. Console equivalence is unmeasured.
+\ No newline at end of file
++- [Writable mirrors take BDA stores](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`APS5_MIRROR_BDA_WRITES`) - opt-in. `addressWritable` grants Write to a whole writable mirror or copy so a BDA GPU store lands instead of faulting and dropping (Wolverine PPSA03671 hung on dropped feedback stores, then GPU hard-recovery when a sequential compute write lost its one-shot stores). `noteMirrorBdaWrites` adds a 64 KiB window per faulted address to writes for write-back. Gap: BDA-table stores are not V#-tracked (`AddWritable`), so with no faults a BDA-written heap mirror can lack a writes entry and its bytes never reach guest memory (CPU reads stale). Feeding writes from the written-page record (`BdaAbi::ForEachWrittenRange`) is unimplemented; that record holds only 256 MiB of distinct 128 KiB chunks per use and overflow throws. Console equivalence unmeasured.
+-- 
+2.53.0.697.g625c4fb2daa
+

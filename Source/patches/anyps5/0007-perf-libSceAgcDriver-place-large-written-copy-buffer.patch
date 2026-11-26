@@ -1,0 +1,142 @@
+From 3699e98249b2257f7301b17ab33e52318822941c Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Thu, 19 Nov 2026 20:30:12 +0100
+Subject: [PATCH 7/7] perf(libSceAgcDriver): place large written copy buffers
+ in VRAM with a cached diff baseline
+
+A written non-sparse region outside an import of at least APS5_VRAM_WORK_MIN_KIB
+(default 8 MiB) now binds its GPU working buffer in host-visible device-local
+memory (the BAR aperture) and keeps the write-back diff baseline in a cached host
+buffer, instead of a host copy buffer plus an anonymous uploaded duplicate. The
+upload reads guest into the cached baseline and memcpys it into the BAR buffer;
+RecordCopyBacks GPU-reads-back the written sub-ranges and WriteBack diffs that
+readback against the cached baseline, so neither diff operand is read uncached.
+The region keeps ordinary copied-write semantics (no staging flags), so reuse and
+write-back tracking are unchanged. This moves the working buffer out of system
+RAM into VRAM and drops the anonymous baseline, fixing the host OOM from uploaded
+shadows and the uncached-read present stall. APS5_NO_VRAM_WORK=1 restores the
+original placement.
+---
+ .../Graphics/include/GuestBufferMemory.hpp    |  1 +
+ .../Graphics/src/GuestBufferMemory.cpp        | 44 ++++++++++++++++---
+ .../dev/debt/changes/agc-vram-work-buffers.md |  5 +++
+ 3 files changed, 44 insertions(+), 6 deletions(-)
+ create mode 100644 docs/dev/debt/changes/agc-vram-work-buffers.md
+
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+index 911a4692bc..02cc56db4d 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp
+@@ -502,6 +502,7 @@ private:
+         std::shared_ptr<Buffer> buffer;
+         // Guest bytes as uploaded; write-back only stores bytes the GPU changed.
+         std::vector<std::byte> uploaded {};
++        std::shared_ptr<Buffer> workBaseline {};
+         // Registered allocation that is imported: its bytes are read from live guest memory, not a snapshot.
+         bool hostBacked = false;
+         // Set when the region is served by an imported allocation; nothing is copied or written back.
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+index d4e61e0e7e..6cb7f77765 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+@@ -6266,6 +6266,16 @@ VkMemoryPropertyFlags copyBufferProperties(bool deviceLocal) {
+     return deviceLocal ? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT : (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+ }
+ 
++bool vramWorkEnabled() {
++    static const bool disabled = std::getenv("APS5_NO_VRAM_WORK") != nullptr;
++    return !disabled;
++}
++
++std::uint64_t vramWorkMinBytes() {
++    static const std::uint64_t bytes = kibSetting("APS5_VRAM_WORK_MIN_KIB", 8192);
++    return bytes;
++}
++
+ // [gputime] classes (APS5_PROFILE_GPU) of a build's GPU copies, barriers included: the copy-ins
+ // of its regions and their copy-backs (staged or host shadows alike).
+ constexpr auto StagingCopyInKey = Recorder::CommandClass::StagingIn;
+@@ -7000,6 +7010,8 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+     }
+     const auto allocated = region.bufferEnd != 0 ? region.bufferEnd - region.begin : bytes;
+     const bool written = region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(bytes));
++    const bool vramWork = written && !region.sparse && region.buffer == nullptr && vramWorkEnabled() && bytes >= vramWorkMinBytes() && deviceLocalHasRoom(context, static_cast<std::size_t>(allocated));
++    bool vram = false;
+     const bool cacheable = region.buffer == nullptr && (region.hostBacked || region.writable) && !written;
+     std::uint64_t uploadGeneration = 0;
+     if (cacheable) {
+@@ -7036,7 +7048,19 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+     // A buffer made by UploadPrepare for a GPU copy that fell back here (its import went) is kept.
+     const bool shared = region.buffer == nullptr && !region.hostBacked && !region.writable && !region.sparse && region.bufferEnd == 0 && region.snapshot.size() == bytes;
+     if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage);
+-    else if (region.buffer == nullptr) region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
++    else if (region.buffer == nullptr) {
++        if (vramWork) {
++            try {
++                region.workBaseline = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
++                region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++                vram = true;
++            } catch (const std::exception&) {
++                region.workBaseline.reset();
++                region.buffer = nullptr;
++            }
++        }
++        if (region.buffer == nullptr) region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
++    }
+     const auto readStart = std::chrono::steady_clock::now();
+     if (profile) allocateUs.fetch_add(microsecondsSince(allocateStart), std::memory_order_relaxed);
+     // Named for the [hooksync] attribution: the reads below go through the flush hook.
+@@ -7045,9 +7069,16 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+         // Only ranges a descriptor may write need the copy the write-back diffs against; the
+         // registered ranges of an address-based shader are read-only to it (AddressRanges).
+         if (!region.sparse) {
+-            GuestMemory::Read(region.begin, region.buffer->Bytes());
+-            readBytes += region.buffer->Bytes().size();
+-            if (written) region.uploaded.assign(region.buffer->Bytes().begin(), region.buffer->Bytes().end());
++            if (vram) {
++                GuestMemory::Read(region.begin, region.workBaseline->Bytes());
++                readBytes += region.workBaseline->Bytes().size();
++                std::memcpy(region.buffer->Bytes().data(), region.workBaseline->Bytes().data(), static_cast<std::size_t>(allocated));
++            } else {
++                region.workBaseline.reset();
++                GuestMemory::Read(region.begin, region.buffer->Bytes());
++                readBytes += region.buffer->Bytes().size();
++                if (written) region.uploaded.assign(region.buffer->Bytes().begin(), region.buffer->Bytes().end());
++            }
+         } else {
+             // `uploaded` holds the backed pieces back to back.
+             const auto target = region.buffer->Bytes().first(static_cast<std::size_t>(allocated));
+@@ -7400,7 +7431,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
+         }
+         const auto from = begin;
+         const auto to = heapMirror ? std::min(end, servedEnd(region)) : std::min(end, region.bufferEnd != 0 ? region.bufferEnd : region.end);
+-        if (from >= to || (writableCopy && to - from < copyReadbackMinBytes())) {
++        if (from >= to || (writableCopy && region.workBaseline == nullptr && to - from < copyReadbackMinBytes())) {
+             trace(begin, end, from >= to ? 2 : 3, &region, to);
+             continue;
+         }
+@@ -7989,7 +8020,8 @@ void GuestBufferMemory::WriteBack() {
+             const auto length = static_cast<std::size_t>(end - begin);
+             const auto current = readback != copyReadbacks.end() ? readback->second->Bytes() : region.buffer->Bytes().subspan(first, length);
+             Require(current.size() == length, "copy readback does not match its write-back");
+-            storeChanged(begin, current, std::span<const std::byte>(region.uploaded).subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
++            const auto baseline = region.workBaseline != nullptr ? std::span<const std::byte>(region.workBaseline->Bytes()) : std::span<const std::byte>(region.uploaded);
++            storeChanged(begin, current, baseline.subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
+             continue;
+         }
+         std::size_t packed = 0;
+diff --git a/docs/dev/debt/changes/agc-vram-work-buffers.md b/docs/dev/debt/changes/agc-vram-work-buffers.md
+new file mode 100644
+index 0000000000..12c9d9ee37
+--- /dev/null
++++ b/docs/dev/debt/changes/agc-vram-work-buffers.md
+@@ -0,0 +1,5 @@
++# libSceAgcDriver
++
++## add Functional
++
++- [VRAM work buffers for large written copies](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (`copyRegion`, `RecordCopyBacks`, `WriteBack`, `APS5_NO_VRAM_WORK`, `APS5_VRAM_WORK_MIN_KIB`) - a written, non-sparse region outside an import, of at least `APS5_VRAM_WORK_MIN_KIB` (default 8 MiB) and with device-local headroom, binds its GPU working buffer (`region.buffer`) in host-visible device-local memory (the BAR aperture) and keeps the write-back diff baseline (`region.workBaseline`) in a cached host buffer, in place of the host copy buffer plus the anonymous `uploaded` duplicate. The upload reads guest memory into the cached baseline and memcpys that into the BAR buffer, so the CPU never reads the aperture; `RecordCopyBacks` records a GPU readback of every written sub-range (the `copyReadbackMinBytes` floor is waived for these regions) and `WriteBack` diffs the readback against the cached baseline, so neither diff operand is read from uncached memory. This moves the working buffer's bytes out of system RAM into VRAM and drops the anonymous baseline, while the region keeps the ordinary copied-write semantics (no `gpuCopy`/`deviceLocal` staging flags, so reuse, `HasCopiedWrites` and the write-back tracking are unchanged). Open: the baseline still occupies the cached host heap (GTT), so only the working buffer leaves system RAM, and a high import budget that exhausts GTT can place the baseline or readback in uncached memory and stall the diff; a use that records no readback (a synchronous draw, or a throw before `RecordCopyBacks`) falls back to reading the BAR working buffer uncached at write-back (correct, slow); a refused device-local allocation falls back to the original host copy and anonymous baseline. It does not bound the RADV NIR memory of a monster-shader compile, which remains a separate host-OOM source. `APS5_NO_VRAM_WORK=1` restores the original placement.
+\ No newline at end of file
+-- 
+2.53.0.697.g625c4fb2daa
+

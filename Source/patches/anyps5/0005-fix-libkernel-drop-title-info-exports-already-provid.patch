@@ -1,0 +1,191 @@
+From 72c37c122a86b504510511080de48efcf973c95d Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Thu, 19 Nov 2026 09:12:38 +0100
+Subject: [PATCH 5/7] fix(libkernel): drop title-info exports already provided
+ by libkernel_sys
+
+The eleven NIDs mirrored in System/src/TitleInfo.cpp are also exported
+by libkernel_sys under the same name-derived NIDs (ComputeNid ignores
+the library name). Every consumer resolves them there: the Wolverine
+link closure needs libkernel_sys directly, the relinked modules bind
+eagerly against the global scope, and the game modules do not import
+these NIDs at all - the importing libraries (FontGs, GnmDriver,
+VideoRecordingP, VdecSavc2) each need libkernel_sys. ldd -r on the
+relinked executable with the rebuilt libkernel.prx reports no undefined
+symbols.
+
+Trim the two over-length module-start debt entries to the 1000 character
+limit and drop the libkernel fragment section that described the mirrors.
+
+Debt: docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+---
+ core/libs/prx/libkernel/CMakeLists.txt        |   1 -
+ .../prx/libkernel/System/src/TitleInfo.cpp    | 107 ------------------
+ .../wolverine-linux-needed-module-start.md    |   4 +-
+ .../wolverine-sce-v2-locale-kernel-exports.md |   8 +-
+ 4 files changed, 3 insertions(+), 117 deletions(-)
+ delete mode 100644 core/libs/prx/libkernel/System/src/TitleInfo.cpp
+
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index f83a689395..b8b1b5d5a2 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -70,7 +70,6 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Sanitizer.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Rtld.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Process.cpp
+-        ${CMAKE_CURRENT_SOURCE_DIR}/System/src/TitleInfo.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Cpuset.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Sandbox.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostCpu.cpp
+diff --git a/core/libs/prx/libkernel/System/src/TitleInfo.cpp b/core/libs/prx/libkernel/System/src/TitleInfo.cpp
+deleted file mode 100644
+index 4651561729..0000000000
+--- a/core/libs/prx/libkernel/System/src/TitleInfo.cpp
++++ /dev/null
+@@ -1,107 +0,0 @@
+-#include "prx/libkernel/include/Api.hpp"
+-#include "prx/libkernel/KernelErrors.hpp"
+-#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+-#include "prx/libc/include/ApplicationHeap.hpp"
+-#include "prx/libc/include/General.hpp"
+-#include "prx/libc/include/GuestErrno.hpp"
+-#include <cerrno>
+-#include <cstddef>
+-#include <cstdint>
+-
+-namespace {
+-
+-struct KernelTitleWorkaround {
+-    std::int32_t version;
+-    std::int32_t align;
+-    std::uint64_t ids[2];
+-};
+-
+-constexpr std::uint32_t ParamSfoAttributeSupportNeoMode = 0x00800000;
+-
+-}
+-
+-extern "C" {
+-
+-int APS5_VABI sceKernelGetCompiledSdkVersion(std::int32_t* version) {
+-    if (version == nullptr) return SCE_KERNEL_ERROR_EINVAL;
+-    static const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
+-    if (!GuestCopyOut_nid_no_patch(version, parameters + 0x10, sizeof(*version))) return SCE_KERNEL_ERROR_EFAULT;
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelGetProsperoCompiledSdkVersion(std::int32_t* version) {
+-    if (version == nullptr) return SCE_KERNEL_ERROR_EINVAL;
+-    const int saved = errno;
+-    static const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
+-    const bool copied = GuestCopyOut_nid_no_patch(version, parameters + 0x14, sizeof(*version));
+-    errno = saved;
+-    if (!copied) return SCE_KERNEL_ERROR_EFAULT;
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelTitleWorkaroundIsEnabled(const KernelTitleWorkaround* workaround, std::int32_t bit, std::int32_t* enabled) {
+-    if (!workaround || !enabled) return static_cast<int>(0x8002000E);
+-    if (static_cast<std::uint32_t>(bit) > 0x78) return static_cast<int>(0x80020016);
+-    KernelTitleWorkaround localWorkaround{};
+-    const int saved = errno;
+-    if (!GuestCopyIn_nid_no_patch(&localWorkaround, workaround, sizeof(localWorkaround))) {
+-        errno = saved;
+-        return static_cast<int>(0x8002000E);
+-    }
+-    const std::int32_t value = static_cast<std::int32_t>((localWorkaround.ids[bit >> 6] >> (bit & 0x3F)) & 1);
+-    const bool copied = GuestCopyOut_nid_no_patch(enabled, &value, sizeof(value));
+-    errno = saved;
+-    if (!copied) return static_cast<int>(0x8002000E);
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelGetAppCategoryType(int pid, std::uint32_t* categoryType) {
+-    if (categoryType == nullptr) return SCE_KERNEL_ERROR_EINVAL;
+-    if (pid < 0) {
+-        *__error_nid_postfix() = 3;
+-        return SCE_KERNEL_ERROR_ESRCH;
+-    }
+-    if (pid != 0 && pid != getpid_nid_postfix()) NotImplemented_nid_no_patch(__func__);
+-    std::uint32_t value = 0;
+-    if (!GetAppCategoryType_nid_no_patch(&value)) NotImplemented_nid_no_patch(__func__);
+-    if (!GuestCopyOut_nid_no_patch(categoryType, &value, sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelIsNeoMode(void) {
+-    std::uint32_t attribute = 0;
+-    if (!GetAppParamSfoAttribute_nid_no_patch(&attribute)) NotImplemented_nid_no_patch(__func__);
+-    return (attribute & ParamSfoAttributeSupportNeoMode) != 0 ? 1 : 0;
+-}
+-
+-int APS5_VABI sceKernelSetProcessProperty(void) {
+-    NotImplemented_nid_no_patch(__func__);
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelAllocateToolMemory(void) {
+-    NotImplemented_nid_no_patch(__func__);
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelAvailableToolMemorySize(void) {
+-    NotImplemented_nid_no_patch(__func__);
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelMapToolMemory(void) {
+-    NotImplemented_nid_no_patch(__func__);
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelGetToolMemoryRange(void) {
+-    NotImplemented_nid_no_patch(__func__);
+-    return 0;
+-}
+-
+-int APS5_VABI sceKernelReleaseToolMemory(void) {
+-    NotImplemented_nid_no_patch(__func__);
+-    return 0;
+-}
+-
+-}
+diff --git a/docs/dev/debt/changes/wolverine-linux-needed-module-start.md b/docs/dev/debt/changes/wolverine-linux-needed-module-start.md
+index 83c5ffdb97..d45e90e97a 100644
+--- a/docs/dev/debt/changes/wolverine-linux-needed-module-start.md
++++ b/docs/dev/debt/changes/wolverine-linux-needed-module-start.md
+@@ -2,8 +2,8 @@
+ 
+ ## change are mapped early for bindings
+ 
+-- [Runtime-loaded modules](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) (`--module-dir`) are mapped early for bindings. Linux starts a module the executable or a required module needs at launch without arguments, and defers the rest to an explicit load of each module; a standard SDK folder module is deferred when the executable imports `sceKernelLoadStartModule` and nothing needs it; its standard SDK dependencies stay started. Windows defers them unless a module outside them or in a standard SDK folder needs them, directly or transitively; those start at startup without arguments. On Windows, the first load of a deferred module starts every deferred module another depends on (failures are skipped), then its own dependencies, once each, with that load's start arguments (#5621, null `argp`); a title that loads none starts none. Console order and arguments are unmeasured; the Linux launch order is the host loader's dependency order, and a module whose initializer needs a runtime service the host libraries only set up later than their own constructors has not been run. On Linux, loading a deferred `--module-dir` module does not start its deferred dependencies. On macOS, a module another module needs starts at startup without arguments.
++- [Runtime-loaded modules](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) (`--module-dir`) are mapped early for bindings. Console order and arguments are unmeasured; Linux uses host-loader dependency order, and initializers needing runtime services set up after host-library constructors are untested. Linux starts what the executable or a required module needs at launch without arguments and defers the rest; an SDK folder module is deferred when the executable imports `sceKernelLoadStartModule` and nothing needs it (its SDK dependencies stay started), and a deferred load does not start deferred dependencies. Windows defers unless needed directly or transitively from outside the SDK folders; those start at startup without arguments. The first load starts each deferred dependency once (failures skipped), then its own, with that load's start arguments (#5621, null `argp`); a title that loads none starts none. macOS starts needed modules at startup without arguments.
+ 
+ ## change Runtime-loaded modules the executable needs
+ 
+-- [Runtime-loaded modules the executable needs](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) (`--module-dir`) are mapped at startup on Windows and started when the title loads them with `sceKernelLoadStartModule`, with their start arguments, as a Unity player loads `mono-ps4.sprx`. A title that calls such a module before loading it finds its initializers not run; whether the console starts it earlier is not measured. A module the executable only imports from and the title never loads itself gets no `module_start` and no initializers at all under this deferral. The [entry stub](../../../core/relinker/elfpatcher/src/windows/WindowsEntryStubBuilder.cpp) prints `Deferred module <path>` at startup for each such module that an import of the executable names, whether or not the title loads it later; an import without a module name is not reported. macOS and Linux start it at startup without arguments; on Linux the host loader runs its `DT_INIT` stub, which passes null start arguments, before the executable entry.
+\ No newline at end of file
++- [Runtime-loaded modules the executable needs](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) (`--module-dir`) are mapped at startup on Windows and started when the title loads them with `sceKernelLoadStartModule`, with their start arguments, as a Unity player loads `mono-ps4.sprx`. Console start order is unmeasured; a title that calls one before loading it finds its initializers not run, and a module the executable only imports from and the title never loads gets no `module_start` or initializers. The [entry stub](../../../core/relinker/elfpatcher/src/windows/WindowsEntryStubBuilder.cpp) prints `Deferred module <path>` at startup for each such module an import of the executable names; an import without a module name is not reported. macOS and Linux start it at startup without arguments; on Linux the host loader runs its `DT_INIT` stub, which passes null start arguments, before the executable entry.
+\ No newline at end of file
+diff --git a/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md b/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+index 38e79c111e..49ee7f6419 100644
+--- a/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
++++ b/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+@@ -7,10 +7,4 @@
+ ## add Functional
+ 
+ - [_Getctype and _Getcvt](../../../core/libs/prx/libc/src/LocaleSupport.cpp) (libc, NIDs `gwAf8VMkXS0`, `HHXmPak83kQ`) - the `std::__sce_v2` Dinkumware locale-table getters follow the call sites in the `eboot.bin` of Marvel's Wolverine (PPSA03671 v01.001.005): `_Getctype` takes the `_Locinfo` object and returns a 16-byte `{table, deleteMode}` pair in registers, and `_Getcvt` returns the 0x28-byte `SceV2Cvtvec` through a hidden output pointer. Both return the classic C locale values, the only locale `_Locinfo` accepts; the table pointer is indexed directly by the character, as the same title indexes `_Getpctype`. The struct layouts and register convention are read from that title's disassembly, not measured on a console; other firmware or SDK versions are unverified.
+-- [std::__sce_v2 _Fiopen, _Random_device, _Thrd_hardware_concurrency and _BADOFF](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc, NIDs `lEeJadNvMbo`, `MQ8-UG0KYnQ`, `dt3C+gjXHKk`, `jRuJ1frROF8`) - the new-ABI names forward to the existing old-ABI exports `_ZSt7_Fiopen`, `_ZSt14_Random_device`, `_ZNSt6thread20hardware_concurrency` and the `_BADOFF` constant (-1). The NIDs come from the [sce_symbols ps5_names list](https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/ps5_names.txt) and the import table of PPSA03671 v01.001.005, whose `_Random_device` call site seeds an MT19937 generator with the result and whose `_Thrd_hardware_concurrency` call site clamps the result for its job system. Console execution is unverified.
+-
+-# libkernel
+-
+-## add Functional
+-
+-- [TitleInfo exports](../../../core/libs/prx/libkernel/System/src/TitleInfo.cpp) (libkernel) - libkernel now also exports `sceKernelGetCompiledSdkVersion`, `sceKernelGetProsperoCompiledSdkVersion`, `sceKernelTitleWorkaroundIsEnabled`, `sceKernelGetAppCategoryType`, `sceKernelIsNeoMode`, `sceKernelSetProcessProperty` and the five tool-memory functions, which previously existed only in libkernel_sys; the game modules of PPSA03671 v01.001.005 import them from libkernel and bind eagerly, so the load failed without them. The five implemented bodies mirror the libkernel_sys ones and inherit their debt entries; `sceKernelSetProcessProperty`, `sceKernelAllocateToolMemory`, `sceKernelAvailableToolMemorySize`, `sceKernelMapToolMemory`, `sceKernelGetToolMemoryRange` and `sceKernelReleaseToolMemory` throw `NotImplemented_nid_no_patch` because devkit tool memory is not modelled. Whether a title process on a console reaches those calls is unmeasured.
+\ No newline at end of file
++- [std::__sce_v2 _Fiopen, _Random_device, _Thrd_hardware_concurrency and _BADOFF](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc, NIDs `lEeJadNvMbo`, `MQ8-UG0KYnQ`, `dt3C+gjXHKk`, `jRuJ1frROF8`) - the new-ABI names forward to the existing old-ABI exports `_ZSt7_Fiopen`, `_ZSt14_Random_device`, `_ZNSt6thread20hardware_concurrency` and the `_BADOFF` constant (-1). The NIDs come from the [sce_symbols ps5_names list](https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/ps5_names.txt) and the import table of PPSA03671 v01.001.005, whose `_Random_device` call site seeds an MT19937 generator with the result and whose `_Thrd_hardware_concurrency` call site clamps the result for its job system. Console execution is unverified.
+\ No newline at end of file
+-- 
+2.53.0.697.g625c4fb2daa
+

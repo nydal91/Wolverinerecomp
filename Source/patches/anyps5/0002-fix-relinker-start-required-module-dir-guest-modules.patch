@@ -1,0 +1,54 @@
+From 540851944de4dd79d54887ac962d19c5473c3246 Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Wed, 18 Nov 2026 22:35:10 +0100
+Subject: [PATCH 2/7] fix(relinker): start required module-dir guest modules at
+ launch on Linux
+
+A guest module in a runtime directory (--module-dir) that the executable
+needs was mapped at startup but its module_start deferred forever: on
+Linux only dlopen_nid_postfix initializes deferred modules, and nothing
+dlopens a module the executable already links. Agc/AgcDriver therefore
+never ran AgcInit when relinked from a title's bundled directory.
+
+Defer only non-required runtime modules; required ones get DT_INIT at
+launch like standard-directory ones.
+
+Debt: docs/dev/debt/changes/wolverine-linux-needed-module-start.md
+---
+ core/relinker/relinker/src/guest/GuestModuleBuilder.cpp  | 2 +-
+ .../debt/changes/wolverine-linux-needed-module-start.md  | 9 +++++++++
+ 2 files changed, 10 insertions(+), 1 deletion(-)
+ create mode 100644 docs/dev/debt/changes/wolverine-linux-needed-module-start.md
+
+diff --git a/core/relinker/relinker/src/guest/GuestModuleBuilder.cpp b/core/relinker/relinker/src/guest/GuestModuleBuilder.cpp
+index 4bd6b5e1a0..ac074ea7d2 100644
+--- a/core/relinker/relinker/src/guest/GuestModuleBuilder.cpp
++++ b/core/relinker/relinker/src/guest/GuestModuleBuilder.cpp
+@@ -569,7 +569,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
+                 needed.push_back("$ORIGIN/" + dependencyPath.lexically_relative(image.SourcePath.parent_path()).generic_string());
+             }
+             needed.insert(needed.end(), moduleHostLibraries[index].begin(), moduleHostLibraries[index].end());
+-            const bool deferLinuxStart = isRuntime(index) && (!standardDirectory(index) || (executableLoadsModules && !required[index]));
++            const bool deferLinuxStart = isRuntime(index) && !required[index] && (!standardDirectory(index) || executableLoadsModules);
+             output = macos ? Elfpatcher::GuestModuleWriter().WriteMacOs(image, needed, guestRunPath, message) : Elfpatcher::GuestModuleWriter().WriteLinux(image, needed, guestRunPath, deferLinuxStart);
+         }
+         if (windows) {
+diff --git a/docs/dev/debt/changes/wolverine-linux-needed-module-start.md b/docs/dev/debt/changes/wolverine-linux-needed-module-start.md
+new file mode 100644
+index 0000000000..83c5ffdb97
+--- /dev/null
++++ b/docs/dev/debt/changes/wolverine-linux-needed-module-start.md
+@@ -0,0 +1,9 @@
++# relinker
++
++## change are mapped early for bindings
++
++- [Runtime-loaded modules](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) (`--module-dir`) are mapped early for bindings. Linux starts a module the executable or a required module needs at launch without arguments, and defers the rest to an explicit load of each module; a standard SDK folder module is deferred when the executable imports `sceKernelLoadStartModule` and nothing needs it; its standard SDK dependencies stay started. Windows defers them unless a module outside them or in a standard SDK folder needs them, directly or transitively; those start at startup without arguments. On Windows, the first load of a deferred module starts every deferred module another depends on (failures are skipped), then its own dependencies, once each, with that load's start arguments (#5621, null `argp`); a title that loads none starts none. Console order and arguments are unmeasured; the Linux launch order is the host loader's dependency order, and a module whose initializer needs a runtime service the host libraries only set up later than their own constructors has not been run. On Linux, loading a deferred `--module-dir` module does not start its deferred dependencies. On macOS, a module another module needs starts at startup without arguments.
++
++## change Runtime-loaded modules the executable needs
++
++- [Runtime-loaded modules the executable needs](../../../core/relinker/relinker/src/guest/GuestModuleBuilder.cpp) (`--module-dir`) are mapped at startup on Windows and started when the title loads them with `sceKernelLoadStartModule`, with their start arguments, as a Unity player loads `mono-ps4.sprx`. A title that calls such a module before loading it finds its initializers not run; whether the console starts it earlier is not measured. A module the executable only imports from and the title never loads itself gets no `module_start` and no initializers at all under this deferral. The [entry stub](../../../core/relinker/elfpatcher/src/windows/WindowsEntryStubBuilder.cpp) prints `Deferred module <path>` at startup for each such module that an import of the executable names, whether or not the title loads it later; an import without a module name is not reported. macOS and Linux start it at startup without arguments; on Linux the host loader runs its `DT_INIT` stub, which passes null start arguments, before the executable entry.
+\ No newline at end of file
+-- 
+2.53.0.697.g625c4fb2daa
+

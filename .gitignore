@@ -1,0 +1,14 @@
+# Upstream toolchain clone (own git repo); our changes are in Source/patches/anyps5/
+AnyPS5/
+# Game files, dumps, runtime layout, screenshots, logs: never committed
+game/
+shots/
+Logs/
+*.log
+# Work area: only the test harness scripts are kept
+work/*
+!work/harness/
+work/harness/*
+!work/harness/*.sh
+!work/harness/*.py
+__pycache__/

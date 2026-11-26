@@ -1,0 +1,326 @@
+From b7e47ea74724d2c8f1422c8cba3a754dc8866590 Mon Sep 17 00:00:00 2001
+From: nydal91 <nydal91@hotmail.com>
+Date: Wed, 18 Nov 2026 22:35:03 +0100
+Subject: [PATCH 1/7] feat(libc,libkernel): add the sce-v2 locale and kernel
+ exports Wolverine imports
+
+Marvel's Wolverine (PPSA03671) imports six std::__sce_v2 / Dinkumware
+symbols from libc (_Getctype, _Getcvt, _Fiopen, _Random_device,
+_Thrd_hardware_concurrency, _BADOFF) and eleven NIDs from libkernel that
+were only exported by libkernel_sys. Forward the libc ones to the
+old-ABI implementations (locale table layouts derived from the title's
+call sites) and mirror the kernel ones in System/src/TitleInfo.cpp, five
+real and six NotImplemented stubs for tool-memory calls the title never
+makes at runtime.
+
+Debt: docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+---
+ core/libs/prx/libc/include/Api.hpp            |   5 +
+ core/libs/prx/libc/include/GuestLocale.hpp    |  11 ++
+ core/libs/prx/libc/src/FileAndHeap.cpp        |   4 +
+ core/libs/prx/libc/src/LocaleSupport.cpp      |  16 ++-
+ core/libs/prx/libc/src/RuntimeSupport.cpp     |   4 +
+ core/libs/prx/libc/src/Threads.cpp            |   4 +
+ core/libs/prx/libkernel/CMakeLists.txt        |   1 +
+ .../prx/libkernel/System/src/TitleInfo.cpp    | 107 ++++++++++++++++++
+ .../wolverine-sce-v2-locale-kernel-exports.md |  16 +++
+ 9 files changed, 163 insertions(+), 5 deletions(-)
+ create mode 100644 core/libs/prx/libkernel/System/src/TitleInfo.cpp
+ create mode 100644 docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+
+diff --git a/core/libs/prx/libc/include/Api.hpp b/core/libs/prx/libc/include/Api.hpp
+index 1105c86dbf..2fb3822073 100644
+--- a/core/libs/prx/libc/include/Api.hpp
++++ b/core/libs/prx/libc/include/Api.hpp
+@@ -282,6 +282,7 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode);
+ int APS5_VABI fopen_s_nid_postfix(FileStream** result, const char* filename, const char* mode);
+ int APS5_VABI fclose_nid_postfix(FileStream* stream);
+ FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const char* filename, int mode, int protection);
++FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filename, int mode, int protection);
+ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream);
+ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream);
+ int APS5_VABI fpurge_nid_postfix(FileStream*);
+@@ -669,6 +670,8 @@ int APS5_VABI _Wctombx_nid_postfix(char* dst, std::uint16_t src, mbstate_t* st);
+ const short* APS5_VABI _Getpctype_nid_postfix();
+ const short* APS5_VABI _Getptolower_nid_postfix();
+ const short* APS5_VABI _Getptoupper_nid_postfix();
++GuestLocale::SceV2Ctypevec APS5_VABI _Getctype_nid_postfix(const GuestLocale::SceV2Locinfo* locale);
++GuestLocale::SceV2Cvtvec APS5_VABI _Getcvt_nid_postfix();
+ mbstate_t* APS5_VABI _Getpmbstate_nid_postfix();
+ mbstate_t* APS5_VABI _Getpwcstate_nid_postfix();
+ GuestLocale::TimeInfo* APS5_VABI _Getptimes_nid_postfix();
+@@ -1118,6 +1121,7 @@ unsigned int APS5_VABI _Atomic_load_4_nid_postfix(volatile unsigned int* target,
+ std::intmax_t APS5_VABI strtoimax_nid_postfix(const char* str, char** endptr, int base);
+ std::uintmax_t APS5_VABI strtoumax_nid_postfix(const char* str, char** endptr, int base);
+ unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix();
++unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix();
+ void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream);
+ void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream);
+ void APS5_VABI flockfile_nid_postfix(FileStream* stream);
+@@ -1347,6 +1351,7 @@ int APS5_VABI _Cnd_wait_nid_postfix(void** conditionHandle, void** mutexHandle);
+ int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHandle, const Xtime* target);
+ int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle);
+ unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
++unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix();
+ int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*);
+ int APS5_VABI _Thrd_yield_nid_postfix();
+ int APS5_VABI _Cnd_signal_nid_postfix(void** handle);
+diff --git a/core/libs/prx/libc/include/GuestLocale.hpp b/core/libs/prx/libc/include/GuestLocale.hpp
+index 90ac0bad3e..98b4be2882 100644
+--- a/core/libs/prx/libc/include/GuestLocale.hpp
++++ b/core/libs/prx/libc/include/GuestLocale.hpp
+@@ -20,6 +20,17 @@ struct SceV2Locinfo {
+     const char* classicName;
+ };
+ 
++struct SceV2Ctypevec {
++    const short* table;
++    std::int32_t deleteMode;
++};
++
++struct SceV2Cvtvec {
++    std::uint32_t page;
++    std::uint32_t maxLength;
++    std::uint32_t reserved[8];
++};
++
+ struct Facet;
+ 
+ struct FacetVtable {
+diff --git a/core/libs/prx/libc/src/FileAndHeap.cpp b/core/libs/prx/libc/src/FileAndHeap.cpp
+index 280b960cfc..79987541bd 100644
+--- a/core/libs/prx/libc/src/FileAndHeap.cpp
++++ b/core/libs/prx/libc/src/FileAndHeap.cpp
+@@ -743,6 +743,10 @@ FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const
+     return nullptr;
+ }
+ 
++FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filename, int mode, int protection) {
++    return _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(filename, mode, protection);
++}
++
+ size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
+     if (size == 0 || count == 0) return 0;
+     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }
+diff --git a/core/libs/prx/libc/src/LocaleSupport.cpp b/core/libs/prx/libc/src/LocaleSupport.cpp
+index 8631d8275d..63697695cb 100644
+--- a/core/libs/prx/libc/src/LocaleSupport.cpp
++++ b/core/libs/prx/libc/src/LocaleSupport.cpp
+@@ -647,11 +647,7 @@ int ConvertCharacter(int value, bool upper) {
+     return (upper ? g_upperTable : g_lowerTable)[static_cast<std::size_t>(value) + 1];
+ }
+ 
+-struct SceV2Cvtvec {
+-    std::uint32_t page;
+-    std::uint32_t maxLength;
+-    std::uint32_t reserved[8];
+-};
++using GuestLocale::SceV2Cvtvec;
+ 
+ inline constexpr SceV2Cvtvec SceV2ClassicCvtvec{1, 1, {}};
+ 
+@@ -1146,6 +1142,7 @@ std::uintptr_t _ZTVSt7codecvtIDic9_MbstatetE_nid_postfix[kCodecvtUtfVtableSlots]
+ };
+ 
+ std::streamoff _ZSt7_BADOFF_nid_postfix = -1;
++std::streamoff _ZNSt8__sce_v27_BADOFFE_nid_postfix = -1;
+ std::fpos_t _ZSt4_Fpz_nid_postfix {};
+ std::int32_t _ZNSt6locale2id7_Id_cntE_nid_postfix = 0;
+ 
+@@ -2367,6 +2364,15 @@ const short* APS5_VABI _Getptoupper_nid_postfix() {
+     return g_upperTable.data() + 1;
+ }
+ 
++GuestLocale::SceV2Ctypevec APS5_VABI _Getctype_nid_postfix(const GuestLocale::SceV2Locinfo* locale) {
++    if (locale == nullptr) throw std::invalid_argument("_Getctype: null locale");
++    return {g_classificationTable.data() + 1, 0};
++}
++
++GuestLocale::SceV2Cvtvec APS5_VABI _Getcvt_nid_postfix() {
++    return SceV2ClassicCvtvec;
++}
++
+ mbstate_t* APS5_VABI _Getpmbstate_nid_postfix() {
+     thread_local mbstate_t state {};
+     return &state;
+diff --git a/core/libs/prx/libc/src/RuntimeSupport.cpp b/core/libs/prx/libc/src/RuntimeSupport.cpp
+index 79e3ecdc96..d33a7458ab 100644
+--- a/core/libs/prx/libc/src/RuntimeSupport.cpp
++++ b/core/libs/prx/libc/src/RuntimeSupport.cpp
+@@ -147,6 +147,10 @@ unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
+     return value;
+ }
+ 
++unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix() {
++    return _ZSt14_Random_devicev_nid_postfix();
++}
++
+ static constexpr int ThrdNomem = 1;
+ static constexpr int ThrdTimedout = 2;
+ static constexpr int ThrdBusy = 3;
+diff --git a/core/libs/prx/libc/src/Threads.cpp b/core/libs/prx/libc/src/Threads.cpp
+index 6e5536ae67..2c70d6a6e5 100644
+--- a/core/libs/prx/libc/src/Threads.cpp
++++ b/core/libs/prx/libc/src/Threads.cpp
+@@ -418,6 +418,10 @@ unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_postfix() {
+     return count;
+ }
+ 
++unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix() {
++    return _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
++}
++
+ int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*) {
+     if (!target)
+         APS5_INVALID_ARG_EX;
+diff --git a/core/libs/prx/libkernel/CMakeLists.txt b/core/libs/prx/libkernel/CMakeLists.txt
+index b8b1b5d5a2..f83a689395 100644
+--- a/core/libs/prx/libkernel/CMakeLists.txt
++++ b/core/libs/prx/libkernel/CMakeLists.txt
+@@ -70,6 +70,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Sanitizer.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Rtld.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Process.cpp
++        ${CMAKE_CURRENT_SOURCE_DIR}/System/src/TitleInfo.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Cpuset.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Sandbox.cpp
+         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/HostCpu.cpp
+diff --git a/core/libs/prx/libkernel/System/src/TitleInfo.cpp b/core/libs/prx/libkernel/System/src/TitleInfo.cpp
+new file mode 100644
+index 0000000000..4651561729
+--- /dev/null
++++ b/core/libs/prx/libkernel/System/src/TitleInfo.cpp
+@@ -0,0 +1,107 @@
++#include "prx/libkernel/include/Api.hpp"
++#include "prx/libkernel/KernelErrors.hpp"
++#include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
++#include "prx/libc/include/ApplicationHeap.hpp"
++#include "prx/libc/include/General.hpp"
++#include "prx/libc/include/GuestErrno.hpp"
++#include <cerrno>
++#include <cstddef>
++#include <cstdint>
++
++namespace {
++
++struct KernelTitleWorkaround {
++    std::int32_t version;
++    std::int32_t align;
++    std::uint64_t ids[2];
++};
++
++constexpr std::uint32_t ParamSfoAttributeSupportNeoMode = 0x00800000;
++
++}
++
++extern "C" {
++
++int APS5_VABI sceKernelGetCompiledSdkVersion(std::int32_t* version) {
++    if (version == nullptr) return SCE_KERNEL_ERROR_EINVAL;
++    static const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
++    if (!GuestCopyOut_nid_no_patch(version, parameters + 0x10, sizeof(*version))) return SCE_KERNEL_ERROR_EFAULT;
++    return 0;
++}
++
++int APS5_VABI sceKernelGetProsperoCompiledSdkVersion(std::int32_t* version) {
++    if (version == nullptr) return SCE_KERNEL_ERROR_EINVAL;
++    const int saved = errno;
++    static const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
++    const bool copied = GuestCopyOut_nid_no_patch(version, parameters + 0x14, sizeof(*version));
++    errno = saved;
++    if (!copied) return SCE_KERNEL_ERROR_EFAULT;
++    return 0;
++}
++
++int APS5_VABI sceKernelTitleWorkaroundIsEnabled(const KernelTitleWorkaround* workaround, std::int32_t bit, std::int32_t* enabled) {
++    if (!workaround || !enabled) return static_cast<int>(0x8002000E);
++    if (static_cast<std::uint32_t>(bit) > 0x78) return static_cast<int>(0x80020016);
++    KernelTitleWorkaround localWorkaround{};
++    const int saved = errno;
++    if (!GuestCopyIn_nid_no_patch(&localWorkaround, workaround, sizeof(localWorkaround))) {
++        errno = saved;
++        return static_cast<int>(0x8002000E);
++    }
++    const std::int32_t value = static_cast<std::int32_t>((localWorkaround.ids[bit >> 6] >> (bit & 0x3F)) & 1);
++    const bool copied = GuestCopyOut_nid_no_patch(enabled, &value, sizeof(value));
++    errno = saved;
++    if (!copied) return static_cast<int>(0x8002000E);
++    return 0;
++}
++
++int APS5_VABI sceKernelGetAppCategoryType(int pid, std::uint32_t* categoryType) {
++    if (categoryType == nullptr) return SCE_KERNEL_ERROR_EINVAL;
++    if (pid < 0) {
++        *__error_nid_postfix() = 3;
++        return SCE_KERNEL_ERROR_ESRCH;
++    }
++    if (pid != 0 && pid != getpid_nid_postfix()) NotImplemented_nid_no_patch(__func__);
++    std::uint32_t value = 0;
++    if (!GetAppCategoryType_nid_no_patch(&value)) NotImplemented_nid_no_patch(__func__);
++    if (!GuestCopyOut_nid_no_patch(categoryType, &value, sizeof(value))) return SCE_KERNEL_ERROR_EFAULT;
++    return 0;
++}
++
++int APS5_VABI sceKernelIsNeoMode(void) {
++    std::uint32_t attribute = 0;
++    if (!GetAppParamSfoAttribute_nid_no_patch(&attribute)) NotImplemented_nid_no_patch(__func__);
++    return (attribute & ParamSfoAttributeSupportNeoMode) != 0 ? 1 : 0;
++}
++
++int APS5_VABI sceKernelSetProcessProperty(void) {
++    NotImplemented_nid_no_patch(__func__);
++    return 0;
++}
++
++int APS5_VABI sceKernelAllocateToolMemory(void) {
++    NotImplemented_nid_no_patch(__func__);
++    return 0;
++}
++
++int APS5_VABI sceKernelAvailableToolMemorySize(void) {
++    NotImplemented_nid_no_patch(__func__);
++    return 0;
++}
++
++int APS5_VABI sceKernelMapToolMemory(void) {
++    NotImplemented_nid_no_patch(__func__);
++    return 0;
++}
++
++int APS5_VABI sceKernelGetToolMemoryRange(void) {
++    NotImplemented_nid_no_patch(__func__);
++    return 0;
++}
++
++int APS5_VABI sceKernelReleaseToolMemory(void) {
++    NotImplemented_nid_no_patch(__func__);
++    return 0;
++}
++
++}
+diff --git a/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md b/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+new file mode 100644
+index 0000000000..38e79c111e
+--- /dev/null
++++ b/docs/dev/debt/changes/wolverine-sce-v2-locale-kernel-exports.md
+@@ -0,0 +1,16 @@
++# libc
++
++## change ios_base and streams
++
++- [std::__sce_v2 ios_base and streams](../../../core/libs/prx/libc/src/LocaleSupport.cpp) (libc) - measured from PPSA28416's `libc.prx` (J03848509). The versioned `ios_base` is `0x48` bytes: `_Addstd` writes the 1-based slot at `0x08`; `_Ios_base_dtor` decrements it, calls the `0x38` callbacks, frees the `0x30`/`0x38` node lists, compares the `0x40` locale slot with `&_ZNSt8__sce_v221_sceLibcClassicLocaleE` (`0x18e120` holds `0x198000`), calls `release` on `*0x40`, and `deleteObject` on a non-null return. The console frees the 8-byte slot; here it is not freed because `release` returns nothing and two streams can share one slot. Node layouts come from disassembly. Six streams are zeroed `0x400` storage; the console has `0x68`/`0x70`-byte streams, so copies fault. `_Getctype`/`_Getcvt` are exported now; their bodies are described in the Functional section.
++
++## add Functional
++
++- [_Getctype and _Getcvt](../../../core/libs/prx/libc/src/LocaleSupport.cpp) (libc, NIDs `gwAf8VMkXS0`, `HHXmPak83kQ`) - the `std::__sce_v2` Dinkumware locale-table getters follow the call sites in the `eboot.bin` of Marvel's Wolverine (PPSA03671 v01.001.005): `_Getctype` takes the `_Locinfo` object and returns a 16-byte `{table, deleteMode}` pair in registers, and `_Getcvt` returns the 0x28-byte `SceV2Cvtvec` through a hidden output pointer. Both return the classic C locale values, the only locale `_Locinfo` accepts; the table pointer is indexed directly by the character, as the same title indexes `_Getpctype`. The struct layouts and register convention are read from that title's disassembly, not measured on a console; other firmware or SDK versions are unverified.
++- [std::__sce_v2 _Fiopen, _Random_device, _Thrd_hardware_concurrency and _BADOFF](../../../core/libs/prx/libc/src/FileAndHeap.cpp) (libc, NIDs `lEeJadNvMbo`, `MQ8-UG0KYnQ`, `dt3C+gjXHKk`, `jRuJ1frROF8`) - the new-ABI names forward to the existing old-ABI exports `_ZSt7_Fiopen`, `_ZSt14_Random_device`, `_ZNSt6thread20hardware_concurrency` and the `_BADOFF` constant (-1). The NIDs come from the [sce_symbols ps5_names list](https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/ps5_names.txt) and the import table of PPSA03671 v01.001.005, whose `_Random_device` call site seeds an MT19937 generator with the result and whose `_Thrd_hardware_concurrency` call site clamps the result for its job system. Console execution is unverified.
++
++# libkernel
++
++## add Functional
++
++- [TitleInfo exports](../../../core/libs/prx/libkernel/System/src/TitleInfo.cpp) (libkernel) - libkernel now also exports `sceKernelGetCompiledSdkVersion`, `sceKernelGetProsperoCompiledSdkVersion`, `sceKernelTitleWorkaroundIsEnabled`, `sceKernelGetAppCategoryType`, `sceKernelIsNeoMode`, `sceKernelSetProcessProperty` and the five tool-memory functions, which previously existed only in libkernel_sys; the game modules of PPSA03671 v01.001.005 import them from libkernel and bind eagerly, so the load failed without them. The five implemented bodies mirror the libkernel_sys ones and inherit their debt entries; `sceKernelSetProcessProperty`, `sceKernelAllocateToolMemory`, `sceKernelAvailableToolMemorySize`, `sceKernelMapToolMemory`, `sceKernelGetToolMemoryRange` and `sceKernelReleaseToolMemory` throw `NotImplemented_nid_no_patch` because devkit tool memory is not modelled. Whether a title process on a console reaches those calls is unmeasured.
+\ No newline at end of file
+-- 
+2.53.0.697.g625c4fb2daa
+

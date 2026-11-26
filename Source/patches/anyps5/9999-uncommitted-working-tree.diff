@@ -1,0 +1,2916 @@
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp b/core/libs/prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp
+index f141956798..a66bf901f9 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp
+@@ -193,6 +193,11 @@ struct PreparedShaders : PreparedShaderState {
+     bool pending = false;
+     std::vector<std::size_t> convertedSamples;
+     std::vector<std::size_t> layerRowSamples;
++    // APS5_INERT_TYPED_READS: per code offset, the program counters of loads through a TYPE 2/3
++    // V# to leave out. Each list is replaced, never changed in place, so a request's span into an
++    // older list stays valid; the replaced lists are kept here.
++    std::map<std::size_t, std::shared_ptr<const std::vector<std::uint32_t>>> inertLoadPcs;
++    std::vector<std::shared_ptr<const std::vector<std::uint32_t>>> retiredInertLoadPcs;
+ };
+ 
+ class SharedCode {
+@@ -364,6 +369,7 @@ struct OwnedRecompileRequest {
+     std::vector<std::byte> header;
+     std::vector<std::uint32_t> userData;
+     std::vector<std::uint32_t> fallbacks;
++    std::vector<std::uint32_t> inertLoadPcs;
+     std::vector<std::vector<std::byte>> regionBytes;
+     std::vector<ShaderRecompiler::MemoryRegion> regions;
+     std::vector<std::vector<std::uint32_t>> linkedWords;
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/include/GuestMemory.hpp b/core/libs/prx/libSceAgcDriver/Execution/include/GuestMemory.hpp
+index 27e4e313e3..cf329e4af0 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/include/GuestMemory.hpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/include/GuestMemory.hpp
+@@ -115,6 +115,10 @@ struct UnchangedQuery {
+ };
+ bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation);
+ bool UnchangedSinceAll(std::span<const UnchangedQuery> queries);
++// The 64 KiB-block pieces of [address, address + bytes) for which UnchangedSince(piece, generation)
++// does not hold, under one tracker lock (adjacent pieces merged). False when the range cannot be
++// answered (not watched, not covered, generation 0): the caller must treat all of it as changed.
++bool ChangedBlocksSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed);
+ std::uint64_t CollectCommittedWrites(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
+ std::uint64_t WriteGeneration();
+ std::uint64_t CollectWrittenBlocks(std::uint64_t address, std::size_t bytes, std::uint64_t since, std::vector<std::pair<std::uint64_t, std::uint64_t>>& written);
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp b/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp
+index 927e026835..a826c8e53f 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Dispatch/Dispatch.cpp
+@@ -385,6 +385,20 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet,
+         lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
+     }
+     timing.Mark("lookup_cache");
++    // A shader adopted from the resolve-ahead pass or found in the dispatch cache
++    // (prebuilt at registration) skips the recompile path below, so apply the
++    // APS5_MAX_COMPUTE_SPIRV_WORDS cap here too: otherwise an oversized shader
++    // reaches vkCreateComputePipelines and the driver can exhaust host memory.
++    if (const auto limit = MaxComputeSpirvWords(); limit != 0 && compiledResult != nullptr && compiledResult->spirv.size() > limit) {
++        const auto reason = std::to_string(compiledResult->spirv.size()) + " SPIR-V words, above APS5_MAX_COMPUTE_SPIRV_WORDS (" + std::to_string(limit) + ")";
++        if (SkipRefusedDispatches()) {
++            ReportRefusedDispatch(address, reason);
++            return;
++        }
++        char where[64];
++        std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
++        throw std::runtime_error(where + reason);
++    }
+     std::vector<DrawPipeline::Range> itemWrites;
+     bool pipelined = false;
+     if (readsClear) {
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Shaders/ShaderRegistry.cpp b/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Shaders/ShaderRegistry.cpp
+index 91d3c56328..405b7f6c6a 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Shaders/ShaderRegistry.cpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/src/Driver/Shaders/ShaderRegistry.cpp
+@@ -1272,6 +1272,8 @@ std::shared_ptr<OwnedRecompileRequest> OwnRecompileRequest(const ShaderRecompile
+     owned->request.context.userData = owned->userData;
+     owned->fallbacks.assign(source.context.linkedCallFallbacks.begin(), source.context.linkedCallFallbacks.end());
+     owned->request.context.linkedCallFallbacks = owned->fallbacks;
++    owned->inertLoadPcs.assign(source.context.inertLoadPcs.begin(), source.context.inertLoadPcs.end());
++    owned->request.context.inertLoadPcs = owned->inertLoadPcs;
+     owned->regionBytes.reserve(memory.size());
+     owned->regions.reserve(memory.size());
+     for (const auto& region : memory) {
+@@ -1380,6 +1382,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
+     AwaitRegisteredPreparation(*snapshot.prepared, lock);
+     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
+     if (std::ranges::find(snapshot.prepared->layerRowSamples, codeOffset) != snapshot.prepared->layerRowSamples.end()) source.context.layerRowSamples = true;
++    if (const auto inert = snapshot.prepared->inertLoadPcs.find(codeOffset); inert != snapshot.prepared->inertLoadPcs.end()) source.context.inertLoadPcs = *inert->second;
+     auto invocationRequest = source;
+     struct PreparedKeyStorage {};
+     auto& key = HostThreadLocal<std::vector<std::uint64_t>, PreparedKeyStorage>();
+@@ -1425,6 +1428,18 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(Shade
+         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
+             if (invocation.Request().context.layerRowSamples) throw;
+             record(snapshot.prepared->layerRowSamples);
++        } catch (const ShaderRecompiler::InertLoadRequired& required) {
++            const auto current = invocation.Request().context.inertLoadPcs;
++            if (std::ranges::find(current, required.pc) != current.end() || current.size() >= 64u) throw;
++            std::lock_guard lock(snapshot.prepared->mutex);
++            auto& slot = snapshot.prepared->inertLoadPcs[codeOffset];
++            auto next = std::make_shared<std::vector<std::uint32_t>>();
++            if (slot != nullptr) {
++                next->assign(slot->begin(), slot->end());
++                snapshot.prepared->retiredInertLoadPcs.push_back(slot);
++            }
++            if (std::ranges::find(*next, required.pc) == next->end()) next->push_back(required.pc);
++            slot = std::move(next);
+         }
+         invocation = InvocationFor(snapshot, codeOffset, request, false, linking);
+     }
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp b/core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp
+index 4d9070ba72..079e2783e3 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp
+@@ -21,6 +21,7 @@
+ #include <bit>
+ #if defined(__x86_64__) || defined(_M_X64)
+ #include <emmintrin.h>
++#include <smmintrin.h>
+ #if defined(_MSC_VER) && !defined(__clang__)
+ #include <intrin.h>
+ #else
+@@ -2734,6 +2735,27 @@ bool UnchangedSince(std::uint64_t address, std::size_t bytes, std::uint64_t gene
+     return tracker.rangeUnchanged(address, bytes, generation);
+ }
+ 
++bool ChangedBlocksSince(std::uint64_t address, std::size_t bytes, std::uint64_t generation, std::vector<std::pair<std::uint64_t, std::uint64_t>>& changed) {
++    changed.clear();
++    if (bytes == 0 || generation == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
++    auto& tracker = Tracker();
++    const auto lock = lockTracker(tracker);
++    tracker.initialize();
++    if (!tracker.watched || !tracker.covers(address, bytes)) return false;
++    const auto end = address + bytes;
++    const auto first = tracker.blockOf(address);
++    const auto last = tracker.blockOf(end - 1);
++    for (auto block = first; block <= last; ++block) {
++        const auto blockStart = tracker.blockBegin(block);
++        const auto begin = std::max(address, blockStart);
++        const auto stop = std::min<std::uint64_t>(end, blockStart + WriteBlockBytes);
++        if (tracker.rangeUnchanged(begin, static_cast<std::size_t>(stop - begin), generation)) continue;
++        if (!changed.empty() && changed.back().second == begin) changed.back().second = stop;
++        else changed.emplace_back(begin, stop);
++    }
++    return true;
++}
++
+ bool UnchangedSinceAll(std::span<const UnchangedQuery> queries) {
+     auto& tracker = Tracker();
+     const auto lock = lockTracker(tracker);
+@@ -3874,6 +3896,29 @@ void WriteChanged(std::uint64_t address, std::span<const std::byte> current, std
+     WriteChanged(address, current, original, ChangedByteStoreLimit());
+ }
+ 
++#if defined(__x86_64__) || defined(_M_X64)
++// Copies 16-byte-aligned `bytes` (a multiple of 16) with streaming loads (see writeChanged).
++__attribute__((target("sse4.1"))) static void streamCopy(std::byte* target, const std::byte* source, std::size_t bytes) {
++    for (std::size_t offset = 0; offset < bytes; offset += 64) {
++        const auto left = bytes - offset;
++        auto* from = const_cast<__m128i*>(reinterpret_cast<const __m128i*>(source + offset));
++        auto* to = reinterpret_cast<__m128i*>(target + offset);
++        if (left >= 64) {
++            const auto a = _mm_stream_load_si128(from);
++            const auto b = _mm_stream_load_si128(from + 1);
++            const auto c = _mm_stream_load_si128(from + 2);
++            const auto d = _mm_stream_load_si128(from + 3);
++            _mm_store_si128(to, a);
++            _mm_store_si128(to + 1, b);
++            _mm_store_si128(to + 2, c);
++            _mm_store_si128(to + 3, d);
++        } else {
++            for (std::size_t piece = 0; piece * 16 < left; ++piece) _mm_store_si128(to + piece, _mm_stream_load_si128(from + piece));
++        }
++    }
++}
++#endif
++
+ static void writeChanged(std::uint64_t address, std::span<const std::byte> current, std::span<const std::byte> original, [[maybe_unused]] std::uint32_t byteStoreLimit, bool keepGuest) {
+     require(current.size() == original.size(), "write-back snapshot sizes differ");
+     BreakProofs();
+@@ -3893,8 +3938,24 @@ static void writeChanged(std::uint64_t address, std::span<const std::byte> curre
+         std::size_t at = 0;
+ #if defined(__x86_64__) || defined(_M_X64)
+         bool masked = false;
++        // `current` is often a GPU readback that landed in uncached (write-combined) memory when the
++        // cached host heap was over budget; ordinary loads from it run at a few MiB/s (a 248 MiB
++        // write-back took ~105 s). Each 4 KiB of it is first copied into a cached bounce buffer with
++        // streaming loads (MOVNTDQA fetches whole lines from write-combined memory and behaves as an
++        // ordinary load on cached memory), and the diff reads the bounce copy.
++        alignas(64) std::byte bounce[4096];
++        std::size_t bounceAt = 0;
++        std::size_t bounceEnd = 0;
+         for (; at + 16 <= size; at += 16) {
+-            const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(current.data() + at));
++            if (at >= bounceEnd) {
++                bounceAt = at;
++                const auto chunk = std::min<std::size_t>(sizeof(bounce), (size - at) & ~std::size_t{15});
++                const auto* source = current.data() + at;
++                if ((reinterpret_cast<std::uintptr_t>(source) & 15u) == 0) streamCopy(bounce, source, chunk);
++                else std::memcpy(bounce, source, chunk);
++                bounceEnd = at + chunk;
++            }
++            const auto bytes = _mm_load_si128(reinterpret_cast<const __m128i*>(bounce + (at - bounceAt)));
+             const auto uploaded = _mm_loadu_si128(reinterpret_cast<const __m128i*>(original.data() + at));
+             auto same = _mm_cmpeq_epi8(bytes, uploaded);
+             if (keepGuest) same = _mm_or_si128(same, _mm_xor_si128(_mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(destination + at)), uploaded), _mm_set1_epi8(-1)));
+diff --git a/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp b/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp
+index 32e21f7149..aa1db382f0 100644
+--- a/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp
++++ b/core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp
+@@ -6228,7 +6228,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
+         const auto path = capture.WriteOptional(directory);
+         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
+     }
+-    if (profile && shader.spirv.size() > 100000) std::fprintf(stderr, "[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
++    if ((profile && shader.spirv.size() > 100000) || shader.spirv.size() > 1000000) std::fprintf(stderr, "[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
+     CreateComputePipeline(state->device, state->DeviceFunction<PFN_vkCreateComputePipelines>("vkCreateComputePipelines"), context.pipelineCache, objects->module, objects->layout, pipelineFlags, stageFlags, specialization.Info(), subgroupSize, &objects->pipeline, context.pipelineCacheSynchronization);
+     objects->destroyModule(objects->device, objects->module, nullptr);
+     objects->module = VK_NULL_HANDLE;
+@@ -6238,7 +6238,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
+         if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
+     }
+     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
+-    if (profile && shader.spirv.size() > 100000) std::fprintf(stderr, "[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (program 0x%llx)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), static_cast<unsigned long long>(programAddress));
++    if ((profile && shader.spirv.size() > 100000) || shader.spirv.size() > 1000000) std::fprintf(stderr, "[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (program 0x%llx)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), static_cast<unsigned long long>(programAddress));
+     return objects;
+ }
+ 
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/BufferPool.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/BufferPool.hpp
+index 14d870463d..d38b218e33 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/BufferPool.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/BufferPool.hpp
+@@ -75,6 +75,7 @@ public:
+     std::size_t RetainedImages();
+     std::optional<BufferAllocation> Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, const char* category = nullptr, bool hostPlaced = false);
+     void Put(const BufferAllocation& allocation) noexcept;
++    VkDeviceSize ReleaseRetained() { return trim(); }
+     VkDeviceSize ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
+     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
+     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/Context.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/Context.hpp
+index 98439fac4b..28c309674e 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/Context.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/Context.hpp
+@@ -10,6 +10,7 @@
+ #include <array>
+ #include <atomic>
+ #include <cstdint>
++#include <cstdlib>
+ #include <cstdio>
+ #include <functional>
+ #include <memory>
+@@ -408,9 +409,30 @@ struct Context {
+             return reported.heapBudget[candidate] != 0 && reported.heapUsage[candidate] < reported.heapBudget[candidate] && bytes <= reported.heapBudget[candidate] - reported.heapUsage[candidate];
+         };
+         if (reported.heapBudget[heap] == 0 || fits(heap)) return type;
++        // Past the reported budget the cached host heap usually still has physical room (RADV
++        // reports a GTT budget below the GTT size). A host-coherent buffer is read back by the CPU
++        // (write-back diffs), and the fallback below lands it in the uncached VRAM aperture, where
++        // those reads run at a few MiB/s (a 248 MiB write-back took ~105 s in gameplay). So the
++        // cached type can be kept while the heap's physical size minus a reserve
++        // (APS5_CACHED_HOST_RESERVE_MIB, default 512) still holds it, with APS5_CACHED_HOST_PAST_BUDGET=1.
++        // Off by default: run 20261122-094721 exhausted GTT that way ("Not enough memory for command
++        // submission", device lost).
++        static const bool budgetOnly = std::getenv("APS5_CACHED_HOST_PAST_BUDGET") == nullptr;
++        static const VkDeviceSize reserve = [] {
++            const char* value = std::getenv("APS5_CACHED_HOST_RESERVE_MIB");
++            return static_cast<VkDeviceSize>(value != nullptr ? std::strtoull(value, nullptr, 10) : 512ull) << 20u;
++        }();
++        const bool cachedType = (memory.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
++        const auto physical = memory.memoryHeaps[heap].size;
++        if (!budgetOnly && cachedType && physical > reserve && reported.heapUsage[heap] <= physical - reserve && bytes <= physical - reserve - reported.heapUsage[heap]) return type;
+         for (std::uint32_t i = 0; i < memory.memoryTypeCount; ++i) {
+             const auto& candidate = memory.memoryTypes[i];
+-            if ((mask & (1u << i)) != 0 && (candidate.propertyFlags & flags) == flags && candidate.heapIndex != heap && fits(candidate.heapIndex)) return i;
++            if ((mask & (1u << i)) != 0 && (candidate.propertyFlags & flags) == flags && candidate.heapIndex != heap && fits(candidate.heapIndex)) {
++                static std::atomic<std::uint64_t> fallbacks{0};
++                const auto count = fallbacks.fetch_add(1) + 1;
++                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[gpu] host-coherent buffer of %llu bytes placed in memory type %u (heap %u) because heap %u uses %llu of %llu MiB (budget %llu MiB); CPU reads of it are uncached; %llu such placements\n", static_cast<unsigned long long>(bytes), i, candidate.heapIndex, heap, static_cast<unsigned long long>(reported.heapUsage[heap] >> 20u), static_cast<unsigned long long>(physical >> 20u), static_cast<unsigned long long>(reported.heapBudget[heap] >> 20u), static_cast<unsigned long long>(count));
++                return i;
++            }
+         }
+         return type;
+     }
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp
+index 3f1bbf11ad..09ebf5f707 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp
+@@ -145,6 +145,9 @@ public:
+         std::uint64_t sets = 0;
+         std::uint64_t pools = 0;
+         std::uint64_t dedicatedPools = 0;
++        std::uint64_t liveDedicated = 0;
++        std::uint64_t kept = 0;
++        std::uint64_t largestDedicated = 0;
+         std::uint64_t keptSets = 0;
+         std::uint64_t reusedSets = 0;
+     };
+@@ -198,6 +201,8 @@ struct PresyncSurface {
+     bool dccKeys;
+ };
+ 
++struct AttachmentLookup;
++
+ class ShaderResources {
+ public:
+     ShaderResources(const Context& context, const ShaderRecompiler::RecompileResult& vertex, const ShaderRecompiler::RecompileResult& fragment, const ColorTarget& target, std::uint64_t indexAddress, std::size_t indexBytes);
+@@ -402,7 +407,7 @@ public:
+     std::size_t BindingCount() const { return bindings.size(); }
+     // Why the fast proof of a Revalidate left the object to the full walk (the [rescache]
+     // revalidate line's reasons); Count: it did not.
+-    enum class FastFail : std::size_t { NoRecord, Collect, Pending, Evicted, Changed, Keys, ClearedView, StorageKeys, Depth, Replaced, Audit, Count };
++    enum class FastFail : std::size_t { NoRecord, Collect, Pending, Evicted, Changed, Keys, ClearedView, StorageKeys, Depth, Replaced, Audit, DepthStorage, Count };
+     struct CollectRefusals {
+         std::uint64_t sampled = 0;
+         std::uint64_t storage = 0;
+@@ -630,6 +635,8 @@ private:
+         std::uint64_t committedGeneration = 0;
+         std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
+         bool committedProved = false;
++        // With `depth`: the lookup to repeat when no depth surface holds the texture.
++        std::shared_ptr<const AttachmentLookup> lookup;
+     };
+     bool keepsTemplateRecords() const;
+     void captureValidation(bool spaceReusable);
+@@ -646,6 +653,7 @@ private:
+         bool sourceEligible = false;
+         bool depthCompare = false;
+         bool sourceRefreshed = false;
++        bool lookedUp = false;
+     };
+     // `serialBefore` is StorageTexture::PendingSerial() loaded before any check of this Revalidate;
+     // `refreshed` the surfaces refreshOwnObjects resolved earlier in the same Revalidate (empty on
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/include/Texture.hpp b/core/libs/prx/libSceAgcDriver/Graphics/include/Texture.hpp
+index fa6b8455b8..8f0744b342 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/include/Texture.hpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/include/Texture.hpp
+@@ -78,6 +78,11 @@ public:
+     // CanCopyFrom says whether the two descriptors address the same surface compatibly.
+     Texture(const Context& context, const std::shared_ptr<StorageTexture>& source, const GuestTextureResource& descriptor, VkComponentMapping components);
+     Texture(const Context& context, VkImage depthImage, VkFormat depthFormat, VkImageAspectFlags aspect, VkComponentMapping components, VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D, std::uint32_t baseLayer = 0, std::shared_ptr<OwnedImage> owner = {}, VkImageUsageFlags usage = 0, std::uint32_t layerCount = VK_REMAINING_ARRAY_LAYERS);
++    // A view of another sampled texture's image: the same surface read as a 2D image and as a 2D array of one layer
++    // shares one image. CanShareImage says whether `descriptor` views `from` that way.
++    Texture(const Context& context, const Texture& from, const GuestTextureResource& descriptor, VkComponentMapping components);
++    static bool CanShareImage(const Context& context, const Texture& from, const GuestTextureResource& descriptor);
++    bool SharesImageWith(const Texture& other) const { return owned != nullptr && owned == other.owned; }
+     struct DepthCopyTag {};
+     Texture(const Context& context, const std::shared_ptr<StorageTexture>& source, const GuestTextureResource& descriptor, VkComponentMapping components, DepthCopyTag);
+     struct SrgbExpandTag {};
+@@ -388,6 +393,12 @@ public:
+         const StorageTexture* found = nullptr;
+     };
+     static bool ScanPending(std::span<PendingQuery> queries);
++    // Whether every pending image over [begin, end) but `except` has another element size and another
++    // extent than the view, both plain 2D surfaces of one level: the view could only read that
++    // image's texels scrambled. False when none overlaps.
++    static bool OnlyScrambledOverlaps(const GuestTextureResource& viewed, std::uint64_t begin, std::uint64_t end, const StorageTexture* except);
++    // Diagnostics: the pending and flushing images over a range, one description each.
++    static std::string DescribePending(std::uint64_t address, std::size_t bytes);
+     // APS5_PROFILE_DRAW, for the flush hook's recorded-store attribution ([hooksync]): the pending
+     // images overlapping a CPU access, whether a store of them would leave every 64 KiB block of the
+     // access to the CPU (the write-back keep rule: a block of a pending layer stamped since the
+@@ -443,6 +454,16 @@ public:
+     // clear before the eviction's flush): what a lookup of its surface would return.
+     bool Cached() const { return cached.load(std::memory_order_acquire); }
+     void SetCached(bool value) { cached.store(value, std::memory_order_release); }
++    // Host-RAM budget for the guest-byte copies (APS5_STORAGE_HOST_COPY_MIB): the storage cache
++    // frees `original` of idle images through DropHostCopy, which acts only where the copy is
++    // optional (see Texture.cpp) and returns the bytes it freed. An image bound as a resident
++    // color target is never dropped: RefreshObligation reads its copy from draw preparation,
++    // outside the locks the drop holds.
++    std::uint64_t HostCopyBytes() const { return original.capacity(); }
++    std::uint64_t DropHostCopy();
++    void MarkTargetUse() {
++        if (!targetUse.load(std::memory_order_relaxed)) targetUse.store(true, std::memory_order_release);
++    }
+     // The pending image whose surface starts at `address` and covers at least `bytes` (a mip chain
+     // contains a descriptor of its first mips), if any; the caller decides whether the geometry fits
+     // (Texture::CanCopyFrom, ResidentPresentable).
+@@ -911,6 +932,7 @@ private:
+     std::uint64_t writes = 0;
+     // `original` holds the guest bytes; false after a GPU-side clear, which never read them.
+     std::vector<bool> layerOriginal;
++    std::atomic<bool> targetUse{false};
+     std::map<std::uint64_t, std::uint64_t> keptAtUnwatch;
+     std::shared_ptr<Buffer> savedBytes;
+     std::vector<std::uint64_t> savedTicket;
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp
+index f8029e37ac..29910306df 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/DepthSurface.cpp
+@@ -1,3 +1,4 @@
++#include <execinfo.h>
+ #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+ #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+ #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+@@ -1126,6 +1127,21 @@ public:
+             clearAspects = 0u;
+             pendingClear = 0u;
+         }
++        if (!GuestMemory::UnchangedSinceAll(sampling.initial)) {
++            std::fprintf(stderr, "[depth] state: host written %d ever %d, sampling active %d, publication planes %zu in progress %d failed %d, pending clear %u, initial depth %f, clear depth %f stencil %u, format %d, tracker generation %llu; callers (driver offsets):\n", hostWritten->load() ? 1 : 0, hostEverWritten->load() ? 1 : 0, samplingActive ? 1 : 0, publication.size(), publicationInProgress ? 1 : 0, publicationFailed ? 1 : 0, static_cast<unsigned>(pendingClear), static_cast<double>(sampling.initialDepth.value_or(-1.0f)), static_cast<double>(target.clearDepth), static_cast<unsigned>(target.clearStencil), static_cast<int>(target.format), static_cast<unsigned long long>(GuestMemory::TrackerGeneration()));
++            void* frames[32];
++            backtrace_symbols_fd(frames, backtrace(frames, 32), 2);
++            for (std::size_t index = 0u; index < sampling.initial.size(); ++index) {
++                const auto& plane = sampling.initial[index];
++                std::fprintf(stderr, "[depth] native multisample depth 0x%llx (%ux%u, %u samples) plane %zu 0x%llx+0x%llx generation %llu: %s\n", static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, target.samples, index, static_cast<unsigned long long>(plane.address), static_cast<unsigned long long>(plane.bytes), static_cast<unsigned long long>(plane.generation), GuestMemory::UnchangedSince(plane.address, plane.bytes, plane.generation) ? "unchanged" : "written");
++                std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
++                GuestMemory::CollectWrittenBlocks(plane.address, plane.bytes, plane.generation, written);
++                std::uint64_t total = 0;
++                for (const auto& [begin, end] : written) total += end - begin;
++                const auto four = uniformPlaneValue<std::uint32_t>(plane.address, plane.bytes);
++                std::fprintf(stderr, "[depth]   %zu written ranges, 0x%llx bytes, first 0x%llx-0x%llx last 0x%llx-0x%llx; only rewatched %d; uniform %d value 0x%08x; newest color alias %d\n", written.size(), static_cast<unsigned long long>(total), static_cast<unsigned long long>(written.empty() ? 0 : written.front().first), static_cast<unsigned long long>(written.empty() ? 0 : written.front().second), static_cast<unsigned long long>(written.empty() ? 0 : written.back().first), static_cast<unsigned long long>(written.empty() ? 0 : written.back().second), GuestMemory::OnlyRewatchedSince(plane.address, plane.bytes, plane.generation) ? 1 : 0, four.has_value() ? 1 : 0, four.value_or(0u), MultisampleColorTargetOver(plane.address, plane.bytes).has_value() ? 1 : 0);
++            }
++        }
+         Require(GuestMemory::UnchangedSinceAll(sampling.initial), "guest writes over native multisample depth are not implemented");
+     }
+ 
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp
+index fb05b0c71f..4f934c2527 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp
+@@ -3960,6 +3960,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
+                 });
+             }
+             if (binding.resident != nullptr) {
++                binding.resident->MarkTargetUse();
+                 timer.phase(PhaseReadTarget);
+                 binding.proxied = AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED;
+                 targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView() : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+index 6cb7f77765..a8017fdd73 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp
+@@ -432,6 +432,19 @@ struct HostImports {
+     std::map<std::uint64_t, std::uint64_t> spaceUses;
+     bool dmaBufSelected = false;
+     std::uint64_t budgetRefusals = 0;
++    // Runs a build asked for and the full budget refused, by base (see noteHotRefusal).
++    struct HotRun {
++        std::uint32_t refusals = 0;
++        std::chrono::steady_clock::time_point since{};
++    };
++    std::map<std::uint64_t, HotRun> hotRuns;
++    // The use counter over time, oldest first: what rotation takes for cold.
++    std::deque<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> useSamples;
++    std::chrono::steady_clock::time_point rotatedAt{};
++    std::chrono::steady_clock::time_point hotReportAt{};
++    std::uint64_t rotatedBytes = 0;
++    std::uint64_t hotImports = 0;
++    std::uint64_t hotImportBytes = 0;
+     std::array<const HostImport*, 4> recentImports{};
+     std::uint64_t recentEpoch = std::numeric_limits<std::uint64_t>::max();
+     std::size_t recentSize = 0;
+@@ -2089,6 +2102,83 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
+     return budget;
+ }
+ 
++// While a recorder is active a retired import is freed only when the recorded work that reads it completes, so a
++// refused request cannot evict for itself: without help the runs imported first keep the budget for good, and the
++// buffers the game uses every frame after that are copied on each use. A run builds keep asking for is hot: it may
++// retire imports unused for ten seconds ahead of a later attempt (APS5_IMPORT_ROTATE=0 turns this off), and one of
++// at least 64 MiB may pass the budget by APS5_HOST_IMPORT_HOT_MIB (default 384; 0 turns it off) where the host heap's
++// reported budget leaves room. Importing such a run saves the buffers that would hold its copies.
++constexpr std::uint32_t HotRefusals = 6;
++constexpr auto RotationIdle = std::chrono::seconds(10);
++constexpr std::uint64_t RotationLargest = 512ull << 20u;
++constexpr std::uint64_t RotationMinimum = 16ull << 20u;
++constexpr std::uint64_t HotReserveMinimum = 64ull << 20u;
++
++bool importRotation() {
++    static const bool enabled = [] {
++        const char* value = std::getenv("APS5_IMPORT_ROTATE");
++        return value == nullptr || value[0] != '0';
++    }();
++    return enabled;
++}
++
++std::uint64_t hotImportReserve() {
++    static const std::uint64_t bytes = [] {
++        const char* value = std::getenv("APS5_HOST_IMPORT_HOT_MIB");
++        return (value != nullptr ? std::strtoull(value, nullptr, 10) : 384ull) << 20u;
++    }();
++    return bytes;
++}
++
++bool hotRun(const HostImports& state, std::uint64_t base) {
++    const auto found = state.hotRuns.find(base);
++    return found != state.hotRuns.end() && found->second.refusals >= HotRefusals && std::chrono::steady_clock::now() - found->second.since < std::chrono::seconds(60);
++}
++
++void noteHotRefusal(HostImports& state, std::uint64_t base) {
++    if (state.hotRuns.size() > 4096) state.hotRuns.clear();
++    auto& run = state.hotRuns[base];
++    const auto now = std::chrono::steady_clock::now();
++    if (run.refusals == 0 || now - run.since >= std::chrono::seconds(60)) run = {0, now};
++    ++run.refusals;
++    if (state.useSamples.empty() || now - state.useSamples.back().first >= std::chrono::seconds(1)) state.useSamples.emplace_back(now, state.useCounter);
++    while (state.useSamples.size() > 1 && now - state.useSamples[1].first >= RotationIdle) state.useSamples.pop_front();
++}
++
++// The imports rotation may retire: unused for RotationIdle, evictable, and none so large that copying it when its use
++// comes back costs more than the hot run saves.
++std::uint64_t retireCold(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
++    if (state.useSamples.empty() || std::chrono::steady_clock::now() - state.useSamples.front().first < RotationIdle) return 0;
++    const auto floor = state.useSamples.front().second;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> victims;
++    std::uint64_t cold = 0;
++    for (const auto& [base, entry] : state.imports) {
++        if (entry.base + entry.bytes > begin && entry.base < end) continue;
++        if (entry.pinnedBytes > RotationLargest || effectiveUse(state, entry) >= floor || !evictable(state, entry)) continue;
++        victims.emplace_back(effectiveUse(state, entry), base);
++        cold += entry.pinnedBytes;
++    }
++    if (cold < wanted) return 0;
++    std::sort(victims.begin(), victims.end());
++    std::uint64_t freed = 0;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
++    for (const auto& [use, base] : victims) {
++        if (freed >= wanted) break;
++        const auto it = state.imports.find(base);
++        freed += it->second.pinnedBytes;
++        noteRetiredUnwatched(unwatched, it->second, lease);
++        retireImport(context.device, state, it, lease);
++    }
++    rewatchRetired(state, std::move(unwatched));
++    return freed;
++}
++
++// The budget of a hot run: the reported room only bounds what exceeds the configured budget.
++std::uint64_t hotBudget(const HostImports& state, std::uint64_t budget, std::uint64_t bytes) {
++    if (hotImportReserve() == 0 || bytes < HotReserveMinimum || state.ceiling != 0 || state.reportedHeapBudget == 0) return budget;
++    return std::max(budget, std::min(budget + hotImportReserve(), state.reportedBudget));
++}
++
+ std::string budgetSource(const Context& context, const HostImports& state, std::uint64_t budget) {
+     const auto configured = importBudget(context);
+     const char* source = state.ceiling != 0 && budget == state.ceiling ? "lowered after vkAllocateMemory failed" : budget < configured ? "the host heap's VK_EXT_memory_budget report" : configuredBudget() != 0 ? "APS5_HOST_IMPORT_MIB" : "the default";
+@@ -2379,9 +2469,12 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
+         if (sameRun(failed->second, run)) return nullptr;
+         failures.erase(failed);
+     }
+-    const auto budget = effectiveBudget(context, state);
++    auto budget = effectiveBudget(context, state);
++    const bool hot = configuredBudget() != 0 && evict && !joined && requester == ImportRequester::Build && hotRun(state, base);
++    if (hot) budget = hotBudget(state, budget, bytes);
+     const auto containing = std::find_if(run.ranges.begin(), run.ranges.end(), [address](const auto& range) { return address >= range->address && address < range->address + range->bytes; });
+     if (const auto remembered = state.evictingRefusals.find({base, bytes}); evict && !state.mirrorsYield && remembered != state.evictingRefusals.end()) {
++        if (requester == ImportRequester::Build && !joined) noteHotRefusal(state, base);
+         if (remembered->second.joined == joined && evictingRefusalCurrent(state, remembered->second, budget) && sameRun(remembered->second, run)) {
+             ++counts.refused;
+             counts.refusedBytes += bytes;
+@@ -2433,6 +2526,15 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
+     auto readyHeld = std::numeric_limits<std::uint64_t>::max();
+     const auto evictable = evict && live + bytes > budget ? evictableBytes(state, base, base + bytes, ready, readyHeld) * (immediate ? 1 : 0) : 0;
+     if (live + bytes > budget + evictable) {
++        if (evict && !joined && requester == ImportRequester::Build) noteHotRefusal(state, base);
++        if (hot && !immediate && bytes >= RotationMinimum && importRotation() && std::chrono::steady_clock::now() - state.rotatedAt > std::chrono::milliseconds(500)) {
++            const auto retiring = retiredPinnedBytes.load(std::memory_order_acquire);
++            const auto wanted = live + bytes - budget;
++            if (wanted > retiring) {
++                state.rotatedAt = std::chrono::steady_clock::now();
++                state.rotatedBytes += retireCold(context, state, lease, wanted - retiring, base, base + bytes);
++            }
++        }
+         // A refused import turns every later use of the range into CPU copies, so say so.
+         static auto lastReport = std::chrono::steady_clock::now() - std::chrono::seconds(60);
+         ++counts.refused;
+@@ -2649,6 +2751,15 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
+     static const bool trace = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
+     state.liveBytes += bytes;
+     state.allocationFailures = 0;
++    if (hot) {
++        ++state.hotImports;
++        state.hotImportBytes += bytes;
++        state.hotRuns.erase(base);
++        if (std::chrono::steady_clock::now() - state.hotReportAt > std::chrono::seconds(10)) {
++            state.hotReportAt = std::chrono::steady_clock::now();
++            std::fprintf(stderr, "[gpu] hot host imports: %llu made (%llu MiB), last 0x%llx+0x%llx; %llu MiB of unused imports retired for them; %llu MiB pinned of %llu MiB\n", static_cast<unsigned long long>(state.hotImports), static_cast<unsigned long long>(state.hotImportBytes >> 20u), static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(state.rotatedBytes >> 20u), static_cast<unsigned long long>(pinnedTotal(state) >> 20u), static_cast<unsigned long long>(budget >> 20u));
++        }
++    }
+     ++counts.made;
+     counts.madeBytes += bytes;
+     for (auto it = state.refusals.lower_bound({base, 0}); it != state.refusals.end() && it->first.first < base + bytes;) it = it->first.first + it->first.second <= base + bytes ? state.refusals.erase(it) : std::next(it);
+@@ -6276,6 +6387,106 @@ std::uint64_t vramWorkMinBytes() {
+     return bytes;
+ }
+ 
++// Kept VRAM work buffers (APS5_VRAM_WORK_CACHE_MIB, default 768; 0 disables). A large written region
++// used to re-read all of guest memory into a fresh baseline, memcpy all of it into a fresh BAR buffer
++// and diff all of it back after every use (a 248 MiB descriptor region costs ~100 ms per dispatch).
++// A kept pair is taken back by the next use of the same range once nothing else holds it (the use
++// that made it has finished and written back), and only the 64 KiB blocks the write tracker reports
++// changed since the pair was last made current are re-read into the baseline and the BAR buffer.
++// The previous use's write-back stores (WriteChanged) stamp the blocks they change, so those are
++// refreshed too; in every other block the baseline, the BAR buffer and guest memory hold the same bytes.
++struct KeptWork {
++    std::shared_ptr<Buffer> buffer;
++    std::shared_ptr<Buffer> baseline;
++    std::uint64_t generation = 0;
++    std::uint64_t used = 0;
++};
++
++struct KeptWorkCache {
++    using Key = std::tuple<std::uint64_t, std::size_t, VkBufferUsageFlags>;
++    AgcDriver::Mutex mutex;
++    VkDevice device = VK_NULL_HANDLE;
++    std::map<Key, KeptWork> entries;
++    std::size_t bytes = 0;
++    std::uint64_t clock = 0;
++    std::uint64_t hits = 0, misses = 0, busy = 0, refreshedBytes = 0, servedBytes = 0;
++};
++
++KeptWorkCache& KeptWorks() {
++    static KeptWorkCache cache;
++    return cache;
++}
++
++std::size_t keptWorkBudget() {
++    static const std::size_t bytes = [] {
++        const char* value = std::getenv("APS5_VRAM_WORK_CACHE_MIB");
++        return static_cast<std::size_t>(value != nullptr ? std::strtoull(value, nullptr, 10) : 0ull) << 20u;
++    }();
++    return bytes;
++}
++
++// Takes the kept pair for the range when no one else holds it; the caller owns it until it hands
++// it back with keepWork. Returns false (and leaves the pair) while an earlier use still holds it.
++bool takeWork(const Context& context, std::uint64_t begin, std::size_t bytes, VkBufferUsageFlags usage, KeptWork& out) {
++    if (keptWorkBudget() == 0) return false;
++    auto& cache = KeptWorks();
++    std::lock_guard lock(cache.mutex);
++    if (cache.device != context.device) {
++        cache.entries.clear();
++        cache.bytes = 0;
++        cache.device = context.device;
++    }
++    const auto found = cache.entries.find(KeptWorkCache::Key{begin, bytes, usage});
++    if (found == cache.entries.end()) {
++        ++cache.misses;
++        return false;
++    }
++    if (found->second.buffer.use_count() != 1 || found->second.baseline.use_count() != 1) {
++        ++cache.busy;
++        return false;
++    }
++    out = std::move(found->second);
++    cache.entries.erase(found);
++    cache.bytes -= bytes;
++    ++cache.hits;
++    return true;
++}
++
++void keepWork(const Context& context, std::uint64_t begin, std::size_t bytes, VkBufferUsageFlags usage, KeptWork work, std::uint64_t refreshed) {
++    const auto budget = keptWorkBudget();
++    if (budget == 0 || work.generation == 0 || bytes > budget) return;
++    auto& cache = KeptWorks();
++    std::lock_guard lock(cache.mutex);
++    if (cache.device != context.device) {
++        cache.entries.clear();
++        cache.bytes = 0;
++        cache.device = context.device;
++    }
++    const KeptWorkCache::Key key{begin, bytes, usage};
++    if (const auto found = cache.entries.find(key); found != cache.entries.end()) {
++        cache.bytes -= bytes;
++        cache.entries.erase(found);
++    }
++    while (!cache.entries.empty() && cache.bytes + bytes > budget) {
++        auto oldest = cache.entries.begin();
++        for (auto at = cache.entries.begin(); at != cache.entries.end(); ++at) {
++            if (at->second.used < oldest->second.used) oldest = at;
++        }
++        cache.bytes -= std::get<1>(oldest->first);
++        cache.entries.erase(oldest);
++    }
++    work.used = ++cache.clock;
++    cache.entries.emplace(key, std::move(work));
++    cache.bytes += bytes;
++    cache.refreshedBytes += refreshed;
++    cache.servedBytes += bytes;
++    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
++    const auto uses = cache.hits + cache.misses + cache.busy;
++    if (profile && uses % 200 == 0) {
++        AgcDriver::ProfilePrint_nid_no_patch("[vramwork] %llu uses: %llu kept hits, %llu misses, %llu busy; %zu kept (%.0f MiB); %.0f of %.0f MiB re-read\n", static_cast<unsigned long long>(uses), static_cast<unsigned long long>(cache.hits), static_cast<unsigned long long>(cache.misses), static_cast<unsigned long long>(cache.busy), cache.entries.size(), cache.bytes / 1048576.0, cache.refreshedBytes / 1048576.0, cache.servedBytes / 1048576.0);
++    }
++}
++
+ // [gputime] classes (APS5_PROFILE_GPU) of a build's GPU copies, barriers included: the copy-ins
+ // of its regions and their copy-backs (staged or host shadows alike).
+ constexpr auto StagingCopyInKey = Recorder::CommandClass::StagingIn;
+@@ -7010,7 +7221,17 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+     }
+     const auto allocated = region.bufferEnd != 0 ? region.bufferEnd - region.begin : bytes;
+     const bool written = region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(bytes));
+-    const bool vramWork = written && !region.sparse && region.buffer == nullptr && vramWorkEnabled() && bytes >= vramWorkMinBytes() && deviceLocalHasRoom(context, static_cast<std::size_t>(allocated));
++    // A large written region gets a work buffer plus a cached diff baseline (kept across uses, see
++    // KeptWork); the work buffer is device-local (BAR) when VRAM has room and a host buffer otherwise.
++    // Experimental (APS5_VRAM_WORK_CACHE_MIB > 0, off by default): also without VRAM room. Measured
++    // 2026-11-21 as a regression on a 15 GiB host (more pinned host memory, 35 s upload stalls).
++    const bool vramRoom = written && !region.sparse && region.buffer == nullptr && vramWorkEnabled() && bytes >= vramWorkMinBytes() && deviceLocalHasRoom(context, static_cast<std::size_t>(allocated));
++    // A kept pair is taken back whatever the room (it is already allocated); a new host-placed work
++    // buffer is only made, and kept, with APS5_VRAM_WORK_KEEP_HOST=1.
++    static const bool keepHost = std::getenv("APS5_VRAM_WORK_KEEP_HOST") != nullptr;
++    const bool keepable = keptWorkBudget() != 0 && written && !region.sparse && region.buffer == nullptr && vramWorkEnabled() && bytes >= vramWorkMinBytes();
++    const bool vramWork = vramRoom || (keepable && keepHost);
++    bool deviceWork = false;
+     bool vram = false;
+     const bool cacheable = region.buffer == nullptr && (region.hostBacked || region.writable) && !written;
+     std::uint64_t uploadGeneration = 0;
+@@ -7047,12 +7268,53 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+     }
+     // A buffer made by UploadPrepare for a GPU copy that fell back here (its import went) is kept.
+     const bool shared = region.buffer == nullptr && !region.hostBacked && !region.writable && !region.sparse && region.bufferEnd == 0 && region.snapshot.size() == bytes;
++    // A kept VRAM work pair for this range (see KeptWork): only its changed blocks are refreshed.
++    if (keepable && !shared && region.buffer == nullptr && (region.hostBacked || region.writable)) {
++        KeptWork kept;
++        if (takeWork(context, region.begin, static_cast<std::size_t>(allocated), usage, kept)) {
++            const auto readStart = std::chrono::steady_clock::now();
++            const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::BufferUpload);
++            // Pending GPU results over the range reach guest memory (and stamp it) before the query.
++            if (const auto hook = GuestMemory::CurrentFlushHook()) hook(region.begin, static_cast<std::size_t>(allocated));
++            const auto generation = GuestMemory::CollectWritesUncached(region.begin, static_cast<std::size_t>(allocated));
++            std::vector<std::pair<std::uint64_t, std::uint64_t>> changed;
++            if (generation != 0 && GuestMemory::ChangedBlocksSince(region.begin, static_cast<std::size_t>(allocated), kept.generation, changed)) {
++                std::uint64_t refreshed = 0;
++                auto baseline = kept.baseline->Bytes();
++                auto work = kept.buffer->Bytes();
++                for (const auto& [first, last] : changed) {
++                    const auto at = static_cast<std::size_t>(first - region.begin);
++                    const auto length = static_cast<std::size_t>(last - first);
++                    GuestMemory::Read(first, baseline.subspan(at, length));
++                    std::memcpy(work.data() + at, baseline.data() + at, length);
++                    refreshed += length;
++                }
++                kept.generation = generation;
++                region.buffer = kept.buffer;
++                region.workBaseline = kept.baseline;
++                region.uploaded.clear();
++                region.snapshot.clear();
++                keepWork(context, region.begin, static_cast<std::size_t>(allocated), usage, std::move(kept), refreshed);
++                if (profile) readUs.fetch_add(microsecondsSince(readStart), std::memory_order_relaxed);
++                return;
++            }
++            // The tracker cannot answer for the range: the pair is dropped and the range uploaded whole.
++        }
++    }
+     if (shared) region.buffer = snapshotCopy(context, region.begin, region.snapshot, usage);
+     else if (region.buffer == nullptr) {
+         if (vramWork) {
+             try {
+                 region.workBaseline = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+-                region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++                if (vramRoom) {
++                    try {
++                        region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
++                        deviceWork = true;
++                    } catch (const std::exception&) {
++                        region.buffer = nullptr;
++                    }
++                }
++                if (region.buffer == nullptr) region.buffer = std::make_shared<Buffer>(context, static_cast<std::size_t>(allocated), usage);
+                 vram = true;
+             } catch (const std::exception&) {
+                 region.workBaseline.reset();
+@@ -7070,9 +7332,12 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
+         // registered ranges of an address-based shader are read-only to it (AddressRanges).
+         if (!region.sparse) {
+             if (vram) {
++                // Collected before the read: a store landing after it is newer than the kept generation.
++                const auto generation = GuestMemory::CollectWritesUncached(region.begin, static_cast<std::size_t>(allocated));
+                 GuestMemory::Read(region.begin, region.workBaseline->Bytes());
+                 readBytes += region.workBaseline->Bytes().size();
+                 std::memcpy(region.buffer->Bytes().data(), region.workBaseline->Bytes().data(), static_cast<std::size_t>(allocated));
++                if (generation != 0 && (deviceWork || keepHost)) keepWork(context, region.begin, static_cast<std::size_t>(allocated), usage, KeptWork{region.buffer, region.workBaseline, generation, 0}, static_cast<std::uint64_t>(allocated));
+             } else {
+                 region.workBaseline.reset();
+                 GuestMemory::Read(region.begin, region.buffer->Bytes());
+@@ -8036,6 +8301,10 @@ void GuestBufferMemory::WriteBack() {
+             packed += static_cast<std::size_t>(last - first);
+         }
+     }
++    // The reference copies are read only by the write-back above, and a GuestBufferMemory is
++    // committed once: release them now instead of when the build is destroyed, since caches can
++    // keep committed builds alive and the copies of large written regions reach hundreds of MiB.
++    for (auto& region : regions) std::vector<std::byte>().swap(region.uploaded);
+     committed = true;
+     lease.clear();
+     space.reset();
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp
+index 8d5cbd25c7..1ecf9f7b52 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp
+@@ -192,6 +192,8 @@ struct CachedTexture {
+     std::shared_ptr<StorageTexture> source;
+     std::uint64_t sourceVersion = 0;
+     std::uint64_t accounted = 0;
++    // Bytes of the image this entry views while the other entry sharing it is the one accounted for it.
++    std::uint64_t sharedBytes = 0;
+     std::uint64_t present = 0;
+     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> committed;
+     // The untrackedKey the snapshot was last read or compared equal at, for a surface outside the
+@@ -222,7 +224,13 @@ struct TextureCache {
+         std::uint64_t evicted = 0;
+         std::uint64_t passed = 0;
+         std::uint64_t stale = 0;
++        std::uint64_t overflowed = 0;
++        std::uint64_t shared = 0;
++        std::uint64_t sharedBytes = 0;
++        std::uint64_t uncachedBytes = 0;
+     } counts;
++    std::chrono::steady_clock::time_point overflowRead{};
++    std::uint64_t overflowFree = 0;
+     std::chrono::steady_clock::time_point countsReported = std::chrono::steady_clock::now();
+     VkPhysicalDevice budgetDevice = VK_NULL_HANDLE;
+     std::chrono::steady_clock::time_point budgetRead{};
+@@ -312,7 +320,20 @@ std::list<CachedTexture>::iterator findTexture(TextureCache& cache, const Textur
+     return cache.entries.end();
+ }
+ 
++// The key of the surface read as the other of a 2D image and a 2D array (T# types 9 and 13).
++TextureKey viewTypeTwin(TextureKey key) {
++    key.words[3] ^= 1u << 30u;
++    return key;
++}
++
+ void eraseTexture(TextureCache& cache, std::list<CachedTexture>::iterator it) {
++    if (it->accounted > 1u && it->source == nullptr) {
++        // The image lives on in the entry sharing it, which is accounted for it from here on.
++        if (const auto twin = findTexture(cache, viewTypeTwin(it->key)); twin != cache.entries.end() && twin->sharedBytes != 0 && twin->texture->SharesImageWith(*it->texture)) {
++            cache.bytes += twin->sharedBytes - std::min(twin->sharedBytes, twin->accounted);
++            twin->accounted = std::exchange(twin->sharedBytes, 0);
++        }
++    }
+     cache.bytes -= it->accounted;
+     if (it->source != nullptr) {
+         for (auto [view, last] = cache.views.equal_range(it->source.get()); view != last; ++view) {
+@@ -344,10 +365,39 @@ void dropUncachedViews(TextureCache& cache) {
+     }
+ }
+ 
++// The frame clock of the sampled cache's hot-set protection (admitTexture): the present count plus
++// one tick for every 2 s without a present. Keyed on presents alone, a level load (minutes without
++// a present) left every entry "used this frame", so a full cache refused every new texture and
++// rebuilt it on each use instead of evicting (thousands per 10 s, `used uncached`).
++// Opt-in (APS5_SAMPLED_IDLE_CLOCK=1): measured once on Wolverine (2026-11-21), the load then
++// evicts instead of refusing, but gameplay came ~5 min later (24 vs 19 min), the gameplay
++// working set (~11.6K bindless textures) not fitting the cache either way.
++std::uint64_t cacheFrame() {
++    static const bool presentsOnly = std::getenv("APS5_SAMPLED_IDLE_CLOCK") == nullptr;
++    const auto presents = Recorder::Presents();
++    if (presentsOnly) return presents;
++    constexpr auto Tick = std::chrono::seconds(2);
++    static std::mutex mutex;
++    static std::uint64_t lastPresents = std::numeric_limits<std::uint64_t>::max();
++    static std::uint64_t ticks = 0;
++    static std::chrono::steady_clock::time_point lastAt{};
++    const auto now = std::chrono::steady_clock::now();
++    std::lock_guard lock(mutex);
++    if (presents != lastPresents) {
++        lastPresents = presents;
++        lastAt = now;
++    } else if (const auto idle = now - lastAt; idle >= Tick) {
++        const auto elapsed = static_cast<std::uint64_t>(idle / Tick);
++        ticks += elapsed;
++        lastAt += Tick * elapsed;
++    }
++    return presents + ticks;
++}
++
+ // Moves an entry to the front (most recently used).
+ void touchTexture(TextureCache& cache, std::list<CachedTexture>::iterator it) {
+     cache.entries.splice(cache.entries.begin(), cache.entries, it);
+-    it->present = Recorder::Presents();
++    it->present = cacheFrame();
+ }
+ 
+ constexpr std::uint64_t SpareSnapshotBytes = 256ull << 20;
+@@ -387,26 +437,68 @@ std::vector<std::byte> spareSnapshot(TextureCache& cache, std::size_t bytes) {
+     return {};
+ }
+ 
+-bool admitTexture(TextureCache& cache, const TextureKey& key, std::uint64_t incoming, std::uint64_t budget) {
++// APS5_TEXTURE_CACHE_OVERFLOW_MIB (default 1536, 0 = off): room past the budget for a working set
++// larger than it. A refused texture is rebuilt by every draw that binds it, and holds its VRAM (and
++// as much staging) until that draw completes anyway: Wolverine's gameplay draws each rebuilt the same
++// ~400 refused textures (~1 GiB) of their 17043. Used only while every cached entry is in use and the
++// device-local heap keeps APS5_TEXTURE_CACHE_HEADROOM_MIB (default 384) free; a cold entry is evicted
++// down to the budget as before.
++std::uint64_t mibSetting(const char* name, std::uint64_t fallback) {
++    const char* text = std::getenv(name);
++    return (text != nullptr && *text != '\0' ? std::strtoull(text, nullptr, 10) : fallback) << 20u;
++}
++
++std::uint64_t overflowBytes() {
++    static const std::uint64_t bytes = mibSetting("APS5_TEXTURE_CACHE_OVERFLOW_MIB", 1536);
++    return bytes;
++}
++
++bool overflowHasRoom(const Context& context, TextureCache& cache) {
++    static const std::uint64_t headroom = mibSetting("APS5_TEXTURE_CACHE_HEADROOM_MIB", 384);
++    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return false;
++    const auto now = std::chrono::steady_clock::now();
++    if (now - cache.overflowRead >= std::chrono::milliseconds(100)) {
++        cache.overflowRead = now;
++        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
++        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
++        properties.pNext = &reported;
++        context.memoryProperties2(context.physical, &properties);
++        cache.overflowFree = 0;
++        for (std::uint32_t i = 0; i < context.memory.memoryHeapCount; ++i) {
++            if ((context.memory.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
++            const auto limit = std::min(reported.heapBudget[i], context.memory.memoryHeaps[i].size);
++            cache.overflowFree = std::max(cache.overflowFree, limit - std::min(limit, reported.heapUsage[i]));
++        }
++    }
++    return cache.overflowFree >= headroom;
++}
++
++bool admitTexture(const Context& context, TextureCache& cache, const TextureKey& key, std::uint64_t incoming, std::uint64_t budget) {
+     if (cache.bytes + incoming <= budget) return true;
+     if (const auto now = std::chrono::steady_clock::now(); now - cache.passedSince >= std::chrono::seconds(1)) {
+         cache.passed = 0;
+         cache.passedSince = now;
+     }
+-    const auto present = Recorder::Presents();
++    const auto present = cacheFrame();
+     if (cache.firstUsesPresent != present) {
+         cache.firstUses.clear();
+         cache.firstUsesPresent = present;
+     }
+     const bool scan = incoming != 0 && present != 0;
+     const bool firstUse = scan && !cache.firstUses.contains(key);
+-    const auto ceiling = budget + budget / 4u;
++    const auto overflow = overflowBytes();
++    const auto ceiling = budget + overflow + budget / 4u;
+     while (!cache.entries.empty() && cache.bytes + incoming > budget) {
+         const auto back = std::prev(cache.entries.end());
+         const bool over = cache.bytes + incoming > ceiling;
+         if (scan && !over && (firstUse ? back->present + 1u >= present : back->present == present)) {
++            if (cache.bytes + incoming <= budget + overflow && overflowHasRoom(context, cache)) {
++                ++cache.counts.overflowed;
++                return true;
++            }
+             cache.firstUses.insert(key);
+             ++cache.counts.uncached;
++            cache.counts.uncachedBytes += incoming;
+             return false;
+         }
+         const bool keep = back->accounted == 0 || (!over && back->texture.use_count() > 1);
+@@ -432,6 +524,48 @@ void reportCacheCounts(TextureCache& cache, std::uint64_t budget) {
+     cache.countsReported = now;
+     const auto counts = std::exchange(cache.counts, {});
+     AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] (10 s): %llu textures cached, %llu used uncached (first use this frame with the least recently used entry used this frame or the last, or a later use with it used this frame), %llu evicted, %llu held ones passed over, %llu found changed; %llu MiB in %zu entries, budget %llu MiB, frame %llu\n", static_cast<unsigned long long>(counts.inserted), static_cast<unsigned long long>(counts.uncached), static_cast<unsigned long long>(counts.evicted), static_cast<unsigned long long>(counts.passed), static_cast<unsigned long long>(counts.stale), static_cast<unsigned long long>(cache.bytes >> 20u), cache.entries.size(), static_cast<unsigned long long>(budget >> 20u), static_cast<unsigned long long>(Recorder::Presents()));
++    std::unordered_map<std::uint64_t, std::pair<std::uint64_t, std::uint64_t>> surfaces;
++    std::uint64_t duplicates = 0, duplicateBytes = 0, large = 0, largeBytes = 0, snapshots = 0;
++    for (const auto& entry : cache.entries) {
++        snapshots += entry.bytes.size();
++        if (entry.accounted >= (2u << 20u)) { ++large; largeBytes += entry.accounted; }
++        if (entry.accounted == 0) continue;
++        auto& seen = surfaces[entry.address];
++        if (seen.first++ != 0) { ++duplicates; duplicateBytes += entry.accounted; }
++    }
++    // Debug aid: APS5_TRACE_TEXTURE_DUPLICATES tallies which key bits differ between entries of one address.
++    static const bool traceDuplicates = std::getenv("APS5_TRACE_TEXTURE_DUPLICATES") != nullptr;
++    if (traceDuplicates) {
++        std::unordered_map<std::uint64_t, const CachedTexture*> firsts;
++        std::map<std::string, std::pair<std::uint64_t, std::uint64_t>> kinds;
++        for (const auto& entry : cache.entries) {
++            if (entry.accounted == 0) continue;
++            const auto [at, fresh] = firsts.try_emplace(entry.address, &entry);
++            if (fresh) continue;
++            const auto& other = *at->second;
++            std::string kind;
++            for (std::size_t i = 0; i < 8; ++i) {
++                if (const auto differing = entry.key.words[i] ^ other.key.words[i]; differing != 0) {
++                    char text[32];
++                    std::snprintf(text, sizeof(text), "w%zu:%08x ", i, differing);
++                    kind += text;
++                }
++            }
++            if (entry.key.components != other.key.components) kind += "components ";
++            if (entry.key.depthCompare != other.key.depthCompare) kind += "compare ";
++            if (!(entry.key.allocation == other.key.allocation)) kind += "allocation ";
++            if (entry.surfaceBytes != other.surfaceBytes) kind += "bytes";
++            auto& tally = kinds[kind];
++            ++tally.first;
++            tally.second += entry.accounted;
++        }
++        std::vector<std::pair<std::uint64_t, std::string>> sorted;
++        for (const auto& [kind, tally] : kinds) sorted.emplace_back(tally.second, kind + " x" + std::to_string(tally.first));
++        std::sort(sorted.rbegin(), sorted.rend());
++        for (std::size_t i = 0; i < std::min<std::size_t>(sorted.size(), 24); ++i) std::fprintf(stderr, "[texture-duplicates] %llu KiB %s\n", static_cast<unsigned long long>(sorted[i].first >> 10u), sorted[i].second.c_str());
++    }
++    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] shared images (10 s): %llu views made of another entry's image (%llu MiB saved)\n", static_cast<unsigned long long>(counts.shared), static_cast<unsigned long long>(counts.sharedBytes >> 20u));
++    AgcDriver::ProfilePrint_nid_no_patch("[texture-cache] overflow (10 s): %llu admitted past the budget, %llu MiB refused; device-local free %llu MiB; %llu entries (%llu MiB) share another entry's address; %llu entries of 2 MiB or more hold %llu MiB; CPU snapshots %llu MiB\n", static_cast<unsigned long long>(counts.overflowed), static_cast<unsigned long long>(counts.uncachedBytes >> 20u), static_cast<unsigned long long>(cache.overflowFree >> 20u), static_cast<unsigned long long>(duplicates), static_cast<unsigned long long>(duplicateBytes >> 20u), static_cast<unsigned long long>(large), static_cast<unsigned long long>(largeBytes >> 20u), static_cast<unsigned long long>(snapshots >> 20u));
+ }
+ 
+ struct ImageMemoEntry {
+@@ -446,7 +580,8 @@ struct ImageMemoEntry {
+     std::uint64_t erasures = 0;
+ };
+ 
+-constexpr std::size_t ImageMemoSlots = 1024;
++// Wider than a bindless table (Wolverine: ~17K entries), which otherwise decodes whole on every walk.
++constexpr std::size_t ImageMemoSlots = 32768;
+ struct ImageMemoTag {};
+ 
+ ImageMemoEntry& imageMemoSlot(std::span<const std::uint32_t> words) {
+@@ -566,6 +701,19 @@ void reportTextureCounters() {
+ // then repeats the proof from write stamps on its next Revalidate. The lookups run inside one build
+ // on one thread; records nobody takes (a build that threw, a resident target looked up outside a
+ // build, a thread that never captures) are dropped by the next capture or by the bound below.
++}
++
++// The inputs of a sampled lookup an attachment served (a depth surface or a multisample target).
++struct AttachmentLookup {
++    std::vector<std::uint32_t> words;
++    GuestTextureResource resource{};
++    VkComponentMapping components{};
++    bool depthCompare = false;
++    VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
++};
++
++namespace {
++
+ struct LookupRecord {
+     const void* object;
+     GuestTextureResource resource;
+@@ -576,6 +724,7 @@ struct LookupRecord {
+     bool depth = false;
+     std::uint64_t committedGeneration = 0;
+     std::vector<std::pair<std::uint64_t, std::uint64_t>> committed;
++    std::shared_ptr<const AttachmentLookup> lookup;
+ };
+ 
+ thread_local std::vector<LookupRecord>* lookupLogSlot = nullptr;
+@@ -589,6 +738,12 @@ std::vector<LookupRecord>& lookupLog() {
+     return ShaderRecompiler::ThreadOwned(lookupLogSlot);
+ }
+ 
++// APS5_NO_ATTACHMENT_RECHECK=1: a sampled attachment no depth surface holds takes the full walk.
++bool AttachmentRecheck() {
++    static const bool disabled = std::getenv("APS5_NO_ATTACHMENT_RECHECK") != nullptr;
++    return !disabled;
++}
++
+ void logLookup(const LookupRecord& record) {
+     auto& log = lookupLog();
+     if (log.size() >= LookupLogBound) {
+@@ -984,14 +1139,15 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
+     Require(!layerRows || (requested.dimension == TextureDimension::k1DArray && !depthCompare), "only a sampled 1D array is laid out as rows of a 2D image");
+     const auto resource = layerRows ? requested : ArrayLayerWindow(requested, context.limits.maxImageArrayLayers);
+     if (resource.baseAddress != requested.baseAddress) guestBytes = 0;
++    const auto attachmentLookup = [&] { return std::make_shared<const AttachmentLookup>(AttachmentLookup{std::vector<std::uint32_t>(words.begin(), words.end()), requested, components, depthCompare, multisampleViewType}); };
+     if (resource.dimension == TextureDimension::k2DMsaa) {
+         Require(!depthCompare, "native multisampled depth comparison sampling is not implemented");
+         if (auto depth = DepthSurfaceTexture(context, words, resource, components, multisampleViewType)) {
+-            logLookup({depth.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true});
++            logLookup({depth.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true, 0, {}, layerRows ? nullptr : attachmentLookup()});
+             return depth;
+         }
+         auto target = MultisampleTargetTexture(context, resource, components, multisampleViewType);
+-        logLookup({target.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true});
++        logLookup({target.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true, 0, {}, layerRows ? nullptr : attachmentLookup()});
+         return target;
+     }
+     if (resource.fmaskCmaskAddress != 0u) {
+@@ -1007,7 +1163,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
+     if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
+     Require(!layerRows || !DepthSurfaceAt(resource.baseAddress), "sampling a native depth surface as a 1D array past maxImageArrayLayers is not implemented");
+     if (auto depth = layerRows ? nullptr : DepthSurfaceTexture(context, words, resource, components)) {
+-        logLookup({depth.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true});
++        logLookup({depth.get(), resource, 0, DccKeys::Uncompressed, 0, nullptr, true, 0, {}, layerRows ? nullptr : attachmentLookup()});
+         return depth;
+     }
+     const auto depthBitsWidth = words.size() >= 4 ? ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) : 0u;
+@@ -1270,11 +1426,27 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
+         eraseTexture(cache, it);
+         ++cache.counts.stale;
+     }
++    static const bool shareTwins = std::getenv("APS5_NO_TEXTURE_SHARING") == nullptr;
++    const auto sharedTwin = [&]() -> std::list<CachedTexture>::iterator {
++        const auto none = cache.entries.end();
++        if (!shareTwins || source != nullptr || clearThroughKeys || depthCompare || layerRows || slabs.has_value() || *keys != DccKeys::Uncompressed || words.size() != 8u) return none;
++        if ((resource.dimension != TextureDimension::k2D && resource.dimension != TextureDimension::k2DArray) || resource.baseArray != 0u || resource.depthOrLastArray != 0u) return none;
++        if (generation == 0 && !committed.has_value()) return none;
++        const auto twin = findTexture(cache, viewTypeTwin(key));
++        if (twin == none || twin->source != nullptr || twin->slabs.has_value() || twin->surfaceBytes != bytes || twin->keys != *keys || twin->committed != committed || !Texture::CanShareImage(context, *twin->texture, resource)) return none;
++        if (Recorder::SnapshotWriteOverlaps(address, bytes)) return none;
++        const bool unchanged = committed.has_value() ? GuestMemory::UnchangedCommittedSince(*committed, twin->generation) : GuestMemory::UnchangedSince(address, bytes, twin->generation);
++        if (!unchanged && (twin->bytes.empty() || !GuestMemory::EqualsCommitted(address, twin->bytes))) return none;
++        twin->generation = snapshotGeneration;
++        touchTexture(cache, twin);
++        return twin;
++    }();
++    const bool sharing = sharedTwin != cache.entries.end();
+     const auto clear = source == nullptr ? SampledClearColor(context, resource, *keys, depthCompare) : std::nullopt;
+     static const bool sampledImport = std::getenv("APS5_NO_SAMPLED_IMPORT") == nullptr;
+     const bool gpuWritten = sampledImport && source == nullptr && !clear && !depthCompare && !layerRows && !slabs.has_value() && *keys == DccKeys::Uncompressed && Recorder::SnapshotWriteOverlaps(address, bytes);
+     const HostImport* gpuSource = gpuWritten ? ExistingHostImportFor(context, address, bytes) : nullptr;
+-    if (source != nullptr || clear.has_value() || gpuSource != nullptr) parkSnapshot(cache, recycled);
++    if (source != nullptr || clear.has_value() || gpuSource != nullptr || sharing) parkSnapshot(cache, recycled);
+     CachedTexture entry{key, address, std::vector<std::byte>{}, nullptr, *keys, snapshotGeneration};
+     entry.committed = std::move(committed);
+     entry.surfaceBytes = bytes;
+@@ -1283,7 +1455,13 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
+         const CacheHold reclaimable(sampledCacheReclaimable);
+         return std::make_shared<Texture>(context, std::forward<decltype(args)>(args)...);
+     };
+-    if (source != nullptr) {
++    if (sharing) {
++        entry.texture = createTexture(*sharedTwin->texture, resource, components);
++        entry.accounted = 1;
++        entry.sharedBytes = sharedTwin->accounted > 1u ? sharedTwin->accounted : sharedTwin->sharedBytes;
++        ++cache.counts.shared;
++        cache.counts.sharedBytes += entry.sharedBytes;
++    } else if (source != nullptr) {
+         entry.source = source;
+         entry.sourceVersion = source->Version();
+         if (depthCompare) {
+@@ -1352,7 +1530,10 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
+         }
+         return record;
+     };
+-    if (!admitTexture(cache, key, entry.accounted, budget)) {
++    const bool admitted = admitTexture(context, cache, key, entry.accounted, budget);
++    // The eviction may have taken the entry accounted for the shared image.
++    if (sharing && admitted && findTexture(cache, viewTypeTwin(key)) == cache.entries.end()) entry.accounted = std::exchange(entry.sharedBytes, 0);
++    if (!admitted) {
+         noteReleased(texture, resource.baseAddress);
+         logLookup(madeRecord());
+         reportCacheCounts(cache, budget);
+@@ -1361,7 +1542,7 @@ std::shared_ptr<Texture> cachedTexture(const Context& context, std::span<const s
+         return texture;
+     }
+     cache.bytes += entry.accounted;
+-    entry.present = Recorder::Presents();
++    entry.present = cacheFrame();
+     ++cache.counts.inserted;
+     logLookup(madeRecord());
+     cache.entries.push_front(std::move(entry));
+@@ -1412,6 +1593,41 @@ std::uint64_t storageCacheBytes() {
+     return StorageTextures().bytes.load(std::memory_order_relaxed);
+ }
+ 
++// APS5_STORAGE_HOST_COPY_MIB: host-RAM budget for the guest-byte copies the cached storage images
++// keep for change detection (StorageTexture::original). The cache budget follows the device-local
++// heap, so on a host with less RAM than VRAM those copies alone can exceed the RAM. Over the
++// budget, the least recently used images drop their copies (StorageTexture::DropHostCopy, which
++// refuses where the copy is still needed). Unset or 0 keeps every copy. Under the cache mutex.
++void trimStorageHostCopies(StorageTextureCache& cache) {
++    static const std::uint64_t budget = [] {
++        const char* text = std::getenv("APS5_STORAGE_HOST_COPY_MIB");
++        return text != nullptr ? std::strtoull(text, nullptr, 10) << 20u : 0u;
++    }();
++    if (budget == 0) return;
++    static std::uint64_t calls = 0, dropped = 0, droppedBytes = 0, refused = 0;
++    static auto lastReport = std::chrono::steady_clock::now();
++    ++calls;
++    std::uint64_t held = 0;
++    for (const auto& entry : cache.entries) held += entry.texture->HostCopyBytes();
++    const auto before = held;
++    for (auto it = cache.entries.rbegin(); it != cache.entries.rend() && held > budget; ++it) {
++        const auto copy = it->texture->HostCopyBytes();
++        if (copy == 0) continue;
++        if (const auto freed = it->texture->DropHostCopy(); freed != 0) {
++            held -= std::min(held, freed);
++            ++dropped;
++            droppedBytes += freed;
++        } else {
++            ++refused;
++        }
++    }
++    const auto now = std::chrono::steady_clock::now();
++    if (now - lastReport >= std::chrono::seconds(10)) {
++        lastReport = now;
++        std::fprintf(stderr, "[storage-host] copies hold %llu MiB (before trim %llu) of a %llu MiB budget over %zu images; %llu dropped (%llu MiB), %llu refused, %llu trims\n", static_cast<unsigned long long>(held >> 20u), static_cast<unsigned long long>(before >> 20u), static_cast<unsigned long long>(budget >> 20u), cache.entries.size(), static_cast<unsigned long long>(dropped), static_cast<unsigned long long>(droppedBytes >> 20u), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(calls));
++    }
++}
++
+ std::list<CachedStorageTexture>::iterator findStorage(StorageTextureCache& cache, const StorageKey& key) {
+     if (TextureHashEnabled()) {
+         const auto found = cache.index.find(key);
+@@ -1606,6 +1822,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
+             cache.index[key] = cache.entries.begin();
+             cache.byImage[texture.get()] = cache.entries.begin();
+             texture->SetCached(true);
++            trimStorageHostCopies(cache);
+             counters.storageCreated.fetch_add(1, std::memory_order_relaxed);
+             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
+         }
+@@ -2116,7 +2333,17 @@ VkDescriptorPool CreateSetPool(const Context& context, std::span<const VkDescrip
+     info.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
+     info.pPoolSizes = sizes.data();
+     VkDescriptorPool pool = VK_NULL_HANDLE;
+-    Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &info, nullptr, &pool), "vkCreateDescriptorPool");
++    const auto create = context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool");
++    auto result = create(context.device, &info, nullptr, &pool);
++    if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY || result == VK_ERROR_OUT_OF_HOST_MEMORY) {
++        // Only retained, unused memory is given back here: the caller may hold the descriptor cache's mutex.
++        const auto released = context.bufferPool != nullptr ? context.bufferPool->ReleaseRetained() : 0;
++        result = create(context.device, &info, nullptr, &pool);
++        std::uint64_t descriptors = 0;
++        for (const auto& size : sizes) descriptors += size.descriptorCount;
++        std::fprintf(stderr, "[descriptors] pool of %llu descriptors out of memory; released %llu MiB of retained buffers, retry result %d\n", static_cast<unsigned long long>(descriptors), static_cast<unsigned long long>(released >> 20u), static_cast<int>(result));
++    }
++    Check(result, "vkCreateDescriptorPool");
+     return pool;
+ }
+ 
+@@ -2252,6 +2479,8 @@ constexpr auto NoRepresentative = std::numeric_limits<std::uint32_t>::max();
+ 
+ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity);
+ 
++std::vector<std::uint32_t> arrayPartners(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity);
++
+ struct ReusedTableElement {
+     TextureKey key{};
+     std::weak_ptr<Texture> texture;
+@@ -2261,6 +2490,9 @@ struct ReusedTableElement {
+     bool rejected = false;
+     std::string message;
+     bool live = false;
++    // With `live`: a one-layer array entry served by the 2D texture of element `representative`
++    // (arrayPartners), resolved after every other element.
++    bool partnered = false;
+     bool substitute = false;
+     std::uint32_t representative = NoRepresentative;
+     GuestTextureResource representativeResource{};
+@@ -2281,9 +2513,85 @@ struct ReusedTable {
+     std::vector<std::string> bound;
+     bool replayable = false;
+     std::vector<std::uint32_t> representatives;
++    std::size_t demoted = 0;
++    std::uint64_t epochsKept = 0;
++    std::uint64_t uses = 0;
+ };
+ 
+-constexpr std::size_t ReusedTableCount = 4;
++constexpr std::size_t ReusedTableCount = 12;
++
++// APS5_NO_TABLE_KEEP=1: a table is dropped whole when one of its entries can no longer be proved.
++bool TableKeep() {
++    static const bool disabled = std::getenv("APS5_NO_TABLE_KEEP") != nullptr;
++    return !disabled;
++}
++
++// APS5_VERIFY_TABLE_KEEP=1: every kept entry is looked up as well and must give the same texture.
++bool VerifyTableKeep() {
++    static const bool enabled = std::getenv("APS5_VERIFY_TABLE_KEEP") != nullptr;
++    return enabled;
++}
++
++enum TableEvent : std::size_t { TableRemembered, TableNotReusable, TableNoneKept, TableStateDuringBuild, TablePendingOverlap, TableEpochKept, TableEpochDropped, TableDemotedPending, TableDemotedWritten, TableDemotedEvicted, TableDiscarded, TableVerified, TableMismatch, TableEventCount };
++
++std::array<std::atomic<std::uint64_t>, TableEventCount>& TableEvents() {
++    static std::array<std::atomic<std::uint64_t>, TableEventCount> events{};
++    return events;
++}
++
++void CountTable(TableEvent event, std::uint64_t count = 1) {
++    if (count != 0) TableEvents()[event].fetch_add(count, std::memory_order_relaxed);
++}
++
++// More entries than this looked up one by one: rebuild the table instead.
++constexpr std::size_t MaxDemotedEntries = 1024;
++
++// `drop` has one flag per query: those entries are looked up on every use from here on, the rest stay.
++bool DemoteEntries(ReusedTable& table, const std::vector<std::uint8_t>& drop, TableEvent event) {
++    const auto count = static_cast<std::size_t>(std::count(drop.begin(), drop.end(), std::uint8_t{1}));
++    if (count == 0) return true;
++    if (!TableKeep() || drop.size() != table.queries.size() || table.ranges.size() != table.queries.size() || table.demoted + count > MaxDemotedEntries) {
++        CountTable(TableDiscarded);
++        return false;
++    }
++    std::vector<GuestMemory::UnchangedQuery> queries;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
++    queries.reserve(table.queries.size() - count);
++    ranges.reserve(table.queries.size() - count);
++    std::size_t kept = 0;
++    for (auto& element : table.elements) {
++        if (element.rejected || element.live || element.substitute) continue;
++        if (kept >= drop.size()) return false;
++        if (drop[kept] != 0) {
++            element.live = true;
++        } else {
++            queries.push_back(table.queries[kept]);
++            ranges.push_back(table.ranges[kept]);
++        }
++        ++kept;
++    }
++    if (kept != drop.size()) return false;
++    table.queries = std::move(queries);
++    table.ranges = std::move(ranges);
++    table.demoted += count;
++    // Replayed outcomes were recorded per entry and stay right: a live one is resolved anew.
++    CountTable(event, count);
++    return true;
++}
++
++// Entries a pending image overlaps; false when the registry moved during the scan.
++bool DemotePending(ReusedTable& table, std::uint64_t serial) {
++    thread_local std::vector<StorageTexture::PendingQuery>* querySlot = nullptr;
++    auto& pending = ShaderRecompiler::ThreadOwned(querySlot);
++    pending.clear();
++    pending.reserve(table.ranges.size());
++    for (const auto& [begin, end] : table.ranges) pending.push_back({begin, end, nullptr, nullptr, false});
++    StorageTexture::ScanPending(pending);
++    if (StorageTexture::PendingSerial() != serial) return false;
++    std::vector<std::uint8_t> drop(pending.size(), 0);
++    for (std::size_t i = 0; i < pending.size(); ++i) drop[i] = pending[i].overlaps ? 1 : 0;
++    return DemoteEntries(table, drop, TableDemotedPending);
++}
+ 
+ std::vector<ReusedTable>& ReusedTables() {
+     thread_local std::vector<ReusedTable>* slot = nullptr;
+@@ -2294,36 +2602,177 @@ bool SameTable(const ReusedTable& table, VkDevice device, const ShaderRecompiler
+     return table.device == device && table.words == binding.guestDescriptor && table.shapes == binding.imageShapes && table.depthCompare == binding.imageDepthCompare;
+ }
+ 
++bool CollectTable(ReusedTable& table, const TableState& state) {
++    std::vector<std::uint8_t> drop(table.queries.size(), 0);
++    for (std::size_t i = 0; i < table.queries.size(); ++i) {
++        const auto& query = table.queries[i];
++        if (!FlushDepthPlanes(query.address, query.bytes).empty() || GuestMemory::CollectWrites(query.address, query.bytes) == 0) drop[i] = 1;
++    }
++    if (CurrentTableState() != state) return false;
++    if (!DemoteEntries(table, drop, TableDemotedWritten)) return false;
++    table.state = state;
++    ++table.epochsKept;
++    return true;
++}
++
+ ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
+     if (state.epoch == 0) return nullptr;
+     auto& tables = ReusedTables();
+-    std::erase_if(tables, [&](const ReusedTable& table) { return table.state != state; });
+-    for (auto& table : tables) {
+-        if (SameTable(table, device, binding)) return &table;
++    std::erase_if(tables, [&](const ReusedTable& table) {
++        auto same = table.state;
++        if (TableKeep()) same.epoch = state.epoch;
++        return same != state;
++    });
++    for (auto table = tables.begin(); table != tables.end(); ++table) {
++        if (!SameTable(*table, device, binding)) continue;
++        if (table->state.epoch == state.epoch) return &*table;
++        // Another ordering point passed: the stamps answer for this epoch once the writes up to it
++        // are collected, as the lookup of each entry would do (depth planes flushed first).
++        if (!CollectTable(*table, state)) {
++            CountTable(TableEpochDropped);
++            tables.erase(table);
++            return nullptr;
++        }
++        CountTable(TableEpochKept);
++        return &*table;
+     }
+     return nullptr;
+ }
+ 
++// APS5_TABLE_STATS=1: what the image table builds would have to redo if elements were kept across
++// builds. Measurement only; it decides nothing.
++bool TableStats() {
++    static const bool enabled = std::getenv("APS5_TABLE_STATS") != nullptr;
++    return enabled;
++}
++
++enum class TableOutcome : std::size_t { Reused, NewWords, StateMoved, NotCurrent, Count };
++
++struct TableStatistics {
++    AgcDriver::Mutex mutex;
++    std::array<std::uint64_t, static_cast<std::size_t>(TableOutcome::Count)> tables{}, elements{}, same{}, changed{}, fresh{};
++    std::array<std::uint64_t, 4> moved{};
++    std::unordered_map<std::uint64_t, const Texture*> known;
++    std::unordered_set<std::uint64_t> distinctTables;
++    std::unordered_set<std::uint64_t> distinctElements;
++    std::unordered_set<std::uint64_t> changedElements;
++    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
++};
++
++TableStatistics& TableStatisticsShared() {
++    static auto* statistics = new TableStatistics();
++    return *statistics;
++}
++
++TableOutcome ClassifyTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
++    auto outcome = TableOutcome::NewWords;
++    for (const auto& table : ReusedTables()) {
++        if (!SameTable(table, device, binding)) continue;
++        if (table.state == state) return TableOutcome::NotCurrent;
++        outcome = TableOutcome::StateMoved;
++        auto& statistics = TableStatisticsShared();
++        std::lock_guard lock(statistics.mutex);
++        if (table.state.epoch != state.epoch) ++statistics.moved[0];
++        if (table.state.unwatched != state.unwatched) ++statistics.moved[1];
++        if (table.state.allocations != state.allocations) ++statistics.moved[2];
++        if (table.state.depthSurfaces != state.depthSurfaces) ++statistics.moved[3];
++    }
++    return outcome;
++}
++
++void NoteTable(TableOutcome outcome, const ShaderRecompiler::DescriptorBinding& binding, std::span<const std::size_t> elementTextures, std::span<const std::shared_ptr<Texture>> textures) {
++    auto& statistics = TableStatisticsShared();
++    std::lock_guard lock(statistics.mutex);
++    const auto at = static_cast<std::size_t>(outcome);
++    ++statistics.tables[at];
++    std::uint64_t tableHash = binding.count;
++    for (std::uint32_t element = 0; element < binding.count; ++element) {
++        std::uint64_t hash = 1469598103934665603ull;
++        const auto mix = [&](std::uint64_t value) { hash = (hash ^ value) * 0x9e3779b97f4a7c15ull; hash ^= hash >> 29u; };
++        for (std::size_t word = 0; word < 8u; ++word) mix(binding.guestDescriptor[static_cast<std::size_t>(element) * 8u + word]);
++        mix(static_cast<std::uint64_t>(binding.imageShapes.at(element)) * 2u + (binding.imageDepthCompare.at(element) ? 1u : 0u));
++        tableHash = (tableHash ^ hash) * 0x9e3779b97f4a7c15ull;
++        const auto index = element < elementTextures.size() ? elementTextures[element] : std::numeric_limits<std::size_t>::max();
++        if (index >= textures.size()) continue;
++        ++statistics.elements[at];
++        statistics.distinctElements.insert(hash);
++        const auto [known, inserted] = statistics.known.try_emplace(hash, textures[index].get());
++        if (inserted) ++statistics.fresh[at];
++        else if (known->second == textures[index].get()) ++statistics.same[at];
++        else {
++            ++statistics.changed[at];
++            statistics.changedElements.insert(hash);
++            known->second = textures[index].get();
++        }
++    }
++    statistics.distinctTables.insert(tableHash);
++    const auto now = std::chrono::steady_clock::now();
++    if (now - statistics.reported < std::chrono::seconds(10)) return;
++    statistics.reported = now;
++    static constexpr std::array<const char*, static_cast<std::size_t>(TableOutcome::Count)> Names{"reused", "new words", "state moved", "not current"};
++    std::string text;
++    for (std::size_t i = 0; i < Names.size(); ++i) text += std::string(i == 0 ? "" : "; ") + Names[i] + " " + std::to_string(statistics.tables[i]) + " tables " + std::to_string(statistics.elements[i]) + " elements (same " + std::to_string(statistics.same[i]) + " changed " + std::to_string(statistics.changed[i]) + " first " + std::to_string(statistics.fresh[i]) + ")";
++    std::string moved;
++    for (const auto count : statistics.moved) moved += " " + std::to_string(count);
++    std::fprintf(stderr, "[table-stats] (10 s): %s; state fields moved (epoch, unwatched, allocations, depthSurfaces):%s; distinct tables %zu, distinct elements %zu, elements that changed %zu\n", text.c_str(), moved.c_str(), statistics.distinctTables.size(), statistics.distinctElements.size(), statistics.changedElements.size());
++    static constexpr std::array<const char*, TableEventCount> EventNames{"remembered", "not reusable", "none kept", "state moved during build", "pending overlap at build", "kept over an epoch", "dropped at an epoch", "entries demoted pending", "entries demoted written", "entries demoted evicted", "discarded", "entries verified", "MISMATCHES"};
++    std::string events;
++    for (std::size_t i = 0; i < TableEventCount; ++i) events += std::string(i == 0 ? "" : ", ") + EventNames[i] + " " + std::to_string(TableEvents()[i].exchange(0, std::memory_order_relaxed));
++    std::fprintf(stderr, "[table-keep] (10 s): %s\n", events.c_str());
++    statistics.tables = statistics.elements = statistics.same = statistics.changed = statistics.fresh = {};
++    statistics.moved = {};
++    statistics.distinctTables.clear();
++    statistics.distinctElements.clear();
++    statistics.changedElements.clear();
++    if (statistics.known.size() > 200000) statistics.known.clear();
++}
++
+ bool TableCurrent(ReusedTable& table) {
++    // A lookup stores depth planes the GPU still holds over its surface before it checks the memory.
++    // APS5_NO_TABLE_DEPTH_FLUSH=1 checks without that.
++    static const bool flush = std::getenv("APS5_NO_TABLE_DEPTH_FLUSH") == nullptr;
++    if (flush && DepthPlanesStale()) {
++        for (const auto& query : table.queries) static_cast<void>(FlushDepthPlanes(query.address, query.bytes));
++    }
+     const auto serial = StorageTexture::PendingSerial();
+     if (serial != table.pendingSerial) {
+-        if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
++        const bool overlaps = StorageTexture::AnyPendingOverlaps(table.ranges);
++        if (StorageTexture::PendingSerial() != serial) return false;
++        if (overlaps && (!TableKeep() || !DemotePending(table, serial))) return false;
+         table.pendingSerial = serial;
+     }
++    if (GuestMemory::UnchangedSinceAll(table.queries)) return true;
++    if (!TableKeep()) return false;
++    std::vector<std::uint8_t> drop(table.queries.size(), 0);
++    for (std::size_t i = 0; i < table.queries.size(); ++i) {
++        const auto& query = table.queries[i];
++        drop[i] = GuestMemory::UnchangedSince(query.address, query.bytes, query.generation) ? 0 : 1;
++    }
++    if (!DemoteEntries(table, drop, TableDemotedWritten)) return false;
+     return GuestMemory::UnchangedSinceAll(table.queries);
+ }
+ 
+-bool CachedTableTextures(const ReusedTable& table, std::vector<std::shared_ptr<Texture>>& cached) {
++bool CachedTableTextures(ReusedTable& table, std::vector<std::shared_ptr<Texture>>& cached) {
+     auto& cache = Textures();
+     std::lock_guard lock(cache.mutex);
+     std::vector<std::list<CachedTexture>::iterator> entries;
+     entries.reserve(table.queries.size());
++    std::vector<std::uint8_t> drop(table.queries.size(), 0);
++    std::size_t kept = 0;
++    bool gone = false;
+     for (const auto& element : table.elements) {
+         if (element.rejected || element.live || element.substitute) continue;
+         const auto it = findTexture(cache, element.key);
+-        if (it == cache.entries.end() || it->texture != element.texture.lock()) return false;
++        if (it == cache.entries.end() || it->texture != element.texture.lock()) {
++            if (!TableKeep() || kept >= drop.size()) return false;
++            drop[kept++] = 1;
++            gone = true;
++            continue;
++        }
++        ++kept;
+         entries.push_back(it);
+     }
++    if (gone && !DemoteEntries(table, drop, TableDemotedEvicted)) return false;
+     cached.reserve(entries.size());
+     for (const auto it : entries) {
+         cached.push_back(it->texture);
+@@ -3157,7 +3606,7 @@ void ShaderResources::reportDescriptorCaches() const {
+     const auto descriptors = context.descriptorCache != nullptr ? context.descriptorCache->Counters() : DescriptorCache::Stats{};
+     const auto samplerHits = context.samplerCache != nullptr ? context.samplerCache->Hits() : 0;
+     const auto samplerMisses = context.samplerCache != nullptr ? context.samplerCache->Misses() : 0;
+-    AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu from %llu pools and %llu dedicated pools, samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
++    AgcDriver::ProfilePrint_nid_no_patch("[descriptors] layouts %llu hits / %llu created, sets %llu from %llu pools and %llu dedicated pools (%llu live, %llu kept, largest %llu descriptors), samplers %llu hits / %llu created\n", static_cast<unsigned long long>(descriptors.layoutHits), static_cast<unsigned long long>(descriptors.layoutMisses), static_cast<unsigned long long>(descriptors.sets), static_cast<unsigned long long>(descriptors.pools), static_cast<unsigned long long>(descriptors.dedicatedPools), static_cast<unsigned long long>(descriptors.liveDedicated), static_cast<unsigned long long>(descriptors.kept), static_cast<unsigned long long>(descriptors.largestDedicated), static_cast<unsigned long long>(samplerHits), static_cast<unsigned long long>(samplerMisses));
+ }
+ 
+ constexpr std::size_t CompactTableKeyWords = 8192;
+@@ -3409,7 +3858,7 @@ namespace {
+ // of the reused ones, fast = every image proved current from stamps, full = the lookups were repeated.
+ // Why the fast path left an object to the full walk (the "fast-fail by reason" counts).
+ using FastFail = ShaderResources::FastFail;
+-constexpr std::array<const char*, static_cast<std::size_t>(FastFail::Count)> FastFailNames{"no record", "collect", "pending image", "evicted image", "memory changed", "keys", "cleared view", "storage keys", "depth surface", "replaced texture", "audit"};
++constexpr std::array<const char*, static_cast<std::size_t>(FastFail::Count)> FastFailNames{"no record", "collect", "pending image", "evicted image", "memory changed", "keys", "cleared view", "storage keys", "depth surface", "replaced texture", "audit", "depth under storage"};
+ using OwnRefreshFallback = ShaderResources::OwnRefreshFallback;
+ constexpr std::array<const char*, static_cast<std::size_t>(OwnRefreshFallback::Count)> OwnRefreshFallbackNames{"disabled", "snapshot texture", "cleared view", "foreign view", "surface key", "not imported", "uncached", "re-run failed"};
+ 
+@@ -3694,7 +4143,7 @@ void ShaderResources::captureValidation(bool spaceReusable) {
+     for (std::size_t i = 0; i < textures.size(); ++i) {
+         if (indices[i] == log.size()) continue;
+         const auto& found = log[indices[i]];
+-        validatedTextures[i] = {found.resource, found.bytes, found.keys, found.generation, 0, found.source, found.depth, true, found.committedGeneration, found.committed};
++        validatedTextures[i] = {found.resource, found.bytes, found.keys, found.generation, 0, found.source, found.depth, true, found.committedGeneration, found.committed, false, found.lookup};
+     }
+     lookupLog().clear();
+     const auto trim = [](auto& scratch) {
+@@ -3756,6 +4205,20 @@ std::size_t ShaderResources::LookupLogCapacity() {
+ // registry mutex), so the pending-image checks are skipped; otherwise one scan answers them for
+ // every surface at once. The stamp checks go through one tracker lock, the cache checks through
+ // the images' cached flags and one touch of the cache.
++namespace {
++
++// APS5_SKIP_STALE_ALIAS=1: an image table entry over memory another image holds results for, of another
++// element size and extent (a transient surface's leftover entry), does not force those results to
++// guest memory on every draw. The entry keeps its last content until they land some other way.
++bool SkipStaleAlias() {
++    static const bool enabled = std::getenv("APS5_SKIP_STALE_ALIAS") != nullptr;
++    return enabled;
++}
++
++std::atomic<std::uint64_t> staleAliasesSkipped{0};
++
++}
++
+ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const PendingOverlap> refreshed, FastFail& reason, std::vector<PendingOverlap>& overlapping, bool& accepted, const std::vector<std::size_t>* only, bool withStorage) {
+     reason = FastFail::Count;
+     overlapping.clear();
+@@ -3797,7 +4260,15 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
+         if (!surface.valid) return fail(FastFail::NoRecord);
+         surface.committedProved = false;
+         if (surface.depth) {
+-            if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, surface.resource, textures[i].get())) return fail(FastFail::Depth);
++            if (textures[i]->HasReuseLookup() || DepthSurfaceHolds(context, surface.resource, textures[i].get())) continue;
++            // A multisample color target, or a plane DepthSurfaceHolds does not answer for: the
++            // walk's own lookup, of this element alone, must hand back the same object.
++            if (!AttachmentRecheck() || surface.lookup == nullptr) return fail(FastFail::Depth);
++            const auto lookup = surface.lookup;
++            const auto logged = lookupLog().size();
++            const auto current = cachedTexture(context, lookup->words, lookup->resource, lookup->components, 0, lookup->depthCompare, lookup->viewType);
++            if (lookupLog().size() > logged) lookupLog().erase(lookupLog().begin() + static_cast<std::ptrdiff_t>(logged), lookupLog().end());
++            if (current != textures[i]) return fail(FastFail::Depth);
+             continue;
+         }
+         if (textures[i]->Released()) return fail(FastFail::Replaced);
+@@ -3872,7 +4343,7 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
+         const auto bytes = static_cast<std::size_t>(image->GuestBytes());
+         if (DepthSurfaceOverlaps(context.device, address, bytes)) {
+             if (!indexProof) depthGuardRefusals.fetch_add(1, std::memory_order_relaxed);
+-            return fail(FastFail::Depth);
++            return fail(FastFail::DepthStorage);
+         }
+         if (GuestMemory::CollectWrites(address, bytes) == 0) {
+             countCollectRefusal(true, address, bytes);
+@@ -3900,6 +4371,17 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
+         // when FindPending names it, and views the cached image of its key (the source, proved by
+         // refreshOwnObjects) when FindPending names nothing. Every other overlap is the full
+         // walk's, or T1's (Revalidate).
++        // Table entries follow every directly bound texture.
++        std::size_t firstTable = std::numeric_limits<std::size_t>::max();
++        const auto tableTexture = [&](std::size_t element) {
++            if (firstTable == std::numeric_limits<std::size_t>::max()) {
++                firstTable = textures.size();
++                for (const auto& table : tableStages) {
++                    for (const auto index : table.elementTextures) firstTable = std::min(firstTable, index);
++                }
++            }
++            return element >= firstTable;
++        };
+         const auto refreshedOwner = [&](const PendingOverlap& owner) {
+             return std::find_if(refreshed.begin(), refreshed.end(), [&](const PendingOverlap& entry) { return entry.element == owner.element && entry.storage == owner.storage; });
+         };
+@@ -3916,11 +4398,16 @@ bool ShaderResources::fastRevalidate(std::uint64_t serialBefore, std::span<const
+                 const auto viewed = pendingLookupSource(context, surface.resource, surface.bytes, entry.depthCompare).source;
+                 return viewed.get() == pending[k].except || (viewed == nullptr && entry.sourceEligible && entry.sourceRefreshed);
+             };
+-            if (const auto entry = refreshedOwner(owners[k]); entry != refreshed.end() && (entry->storage || pending[k].found == pending[k].except || (pending[k].found == nullptr && entry->sourceEligible) || lookupAccepts(*entry))) {
++            if (const auto entry = refreshedOwner(owners[k]); entry != refreshed.end() && (entry->lookedUp || pending[k].except != nullptr) && (entry->lookedUp || entry->storage || pending[k].found == pending[k].except || (pending[k].found == nullptr && entry->sourceEligible) || lookupAccepts(*entry))) {
+                 if (BuildProfiled()) Revalidations().refreshedOverlaps.fetch_add(1, std::memory_order_relaxed);
+                 accepted = true;
+                 continue;
+             }
++            if (SkipStaleAlias() && !owners[k].storage && tableTexture(owners[k].element) && validatedTextures[owners[k].element].keys == DccKeys::Uncompressed && StorageTexture::OnlyScrambledOverlaps(validatedTextures[owners[k].element].resource, pending[k].begin, pending[k].end, pending[k].except)) {
++                const auto count = staleAliasesSkipped.fetch_add(1, std::memory_order_relaxed);
++                if (BuildProfiled() && count % 5000u == 0u) std::fprintf(stderr, "[stale-alias] %llu overlaps skipped, last at 0x%llx\n", static_cast<unsigned long long>(count + 1u), static_cast<unsigned long long>(pending[k].begin));
++                continue;
++            }
+             overlapping.push_back(owners[k]);
+         }
+         if (!overlapping.empty()) {
+@@ -4010,7 +4497,111 @@ bool ShaderResources::fastRevalidateEach() {
+     return true;
+ }
+ 
++namespace {
++
++// APS5_T1_TIMES=1: wall and thread CPU time of each step of a revalidation; the difference was waited.
++bool T1Times() {
++    static const bool enabled = std::getenv("APS5_T1_TIMES") != nullptr;
++    return enabled;
++}
++
++enum class T1Step : std::size_t { Prologue, FastPass, FastFailed, Representatives, ViewRefresh, ViewKeep, LookupSnapshot, LookupView, StorageRefresh, RefreshAll, RerunPass, RerunFailed, Walk, Count };
++
++struct T1Statistics {
++    struct Cost {
++        std::uint64_t count = 0;
++        std::uint64_t wall = 0;
++        std::uint64_t cpu = 0;
++    };
++    AgcDriver::Mutex mutex;
++    std::array<Cost, static_cast<std::size_t>(T1Step::Count)> steps{};
++    std::map<std::pair<std::uint64_t, std::size_t>, Cost> surfaces;
++    std::chrono::steady_clock::time_point reported = std::chrono::steady_clock::now();
++};
++
++T1Statistics& T1Shared() {
++    static auto* statistics = new T1Statistics();
++    return *statistics;
++}
++
++std::uint64_t ThreadCpuNanoseconds() {
++    timespec now{};
++    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &now);
++    return static_cast<std::uint64_t>(now.tv_sec) * 1000000000ull + static_cast<std::uint64_t>(now.tv_nsec);
++}
++
++class T1Timer {
++public:
++    explicit T1Timer(T1Step step, std::uint64_t address = 0) : step(step), address(address) {
++        if (!T1Times()) return;
++        wall = GuestMemory::SteadyNanoseconds();
++        cpu = ThreadCpuNanoseconds();
++    }
++    void Become(T1Step other) { step = other; }
++    ~T1Timer() {
++        if (!T1Times()) return;
++        const auto spentCpu = ThreadCpuNanoseconds() - cpu;
++        const auto now = GuestMemory::SteadyNanoseconds();
++        const auto spent = now - wall;
++        auto& shared = T1Shared();
++        std::lock_guard lock(shared.mutex);
++        const auto add = [&](T1Statistics::Cost& cost) {
++            ++cost.count;
++            cost.wall += spent;
++            cost.cpu += spentCpu;
++        };
++        add(shared.steps[static_cast<std::size_t>(step)]);
++        if (address != 0) add(shared.surfaces[{address, static_cast<std::size_t>(step)}]);
++        const auto clock = std::chrono::steady_clock::now();
++        if (clock - shared.reported < std::chrono::seconds(10)) return;
++        shared.reported = clock;
++        static constexpr std::array<const char*, static_cast<std::size_t>(T1Step::Count)> Names{"prologue", "fast passed", "fast failed", "representatives", "view refresh", "view kept", "lookup snapshot", "lookup view", "storage refresh", "refresh (all)", "re-run passed", "re-run failed", "walk"};
++        std::string text;
++        for (std::size_t i = 0; i < Names.size(); ++i) {
++            const auto& cost = shared.steps[i];
++            if (cost.count == 0) continue;
++            char part[120];
++            std::snprintf(part, sizeof(part), " %s=%llux/%.0f/%.0f", Names[i], static_cast<unsigned long long>(cost.count), static_cast<double>(cost.wall) / 1e6, static_cast<double>(cost.cpu) / 1e6);
++            for (auto* at = part + 1; *at != 0 && *at != '='; ++at) if (*at == ' ') *at = '-';
++            text += part;
++        }
++        std::vector<std::pair<std::pair<std::uint64_t, std::size_t>, T1Statistics::Cost>> worst(shared.surfaces.begin(), shared.surfaces.end());
++        std::sort(worst.begin(), worst.end(), [](const auto& left, const auto& right) { return left.second.wall > right.second.wall; });
++        for (std::size_t i = 0; i < worst.size() && i < 8; ++i) {
++            char part[160];
++            std::snprintf(part, sizeof(part), " 0x%llx:%s=%llux/%.0f/%.0f", static_cast<unsigned long long>(worst[i].first.first), Names[worst[i].first.second], static_cast<unsigned long long>(worst[i].second.count), static_cast<double>(worst[i].second.wall) / 1e6, static_cast<double>(worst[i].second.cpu) / 1e6);
++            for (auto* at = part + 1; *at != 0 && *at != '='; ++at) if (*at == ' ') *at = '-';
++            text += (i == 0 ? " |" : "") + std::string(part);
++        }
++        std::fprintf(stderr, "[t1-times] (10 s, count/wall ms/cpu ms):%s\n", text.c_str());
++        shared.steps = {};
++        shared.surfaces.clear();
++    }
++    T1Timer(const T1Timer&) = delete;
++    T1Timer& operator=(const T1Timer&) = delete;
++
++private:
++    T1Step step;
++    std::uint64_t address;
++    std::uint64_t wall = 0;
++    std::uint64_t cpu = 0;
++};
++
++}
++
+ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span<const CompiledShader> shaders, std::span<PendingOverlap> overlapping) {
++    bool outOfOrder = false;
++    const auto uncached = [](std::size_t site) {
++        static std::array<std::atomic<std::uint64_t>, 12> sites{};
++        static std::atomic<std::uint64_t> total{0};
++        sites[site].fetch_add(1, std::memory_order_relaxed);
++        if (BuildProfiled() && total.fetch_add(1, std::memory_order_relaxed) % 2000u == 0u) {
++            std::string text;
++            for (const auto& count : sites) text += " " + std::to_string(count.load(std::memory_order_relaxed));
++            std::fprintf(stderr, "[t1] uncached by exit (cumulative):%s\n", text.c_str());
++        }
++        return OwnRefreshFallback::Uncached;
++    };
+     const auto listed = [&](std::size_t element, bool storage) {
+         return std::find_if(overlapping.begin(), overlapping.end(), [&](const PendingOverlap& overlap) { return overlap.element == element && overlap.storage == storage; });
+     };
+@@ -4019,11 +4610,55 @@ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span
+     // view stays the lookup's answer only when that image is its own source. `sourceEligible` is
+     // recorded whichever branch answers: a later refresh of this call may flush the source, and
+     // the re-run then judges the surface by the other branch.
+-    const auto refreshView = [&](std::size_t i, PendingOverlap& overlap, bool depthCompare) {
++    // A surface the rules below have no answer for: the walk's own lookup, of this element alone, must
++    // hand back the same object; its record becomes the one that lookup proved, and the re-run judges
++    // it with the rest. APS5_NO_T1_LOOKUP=1 takes the full walk instead.
++    const auto lookedUp = [&](PendingOverlap& overlap, std::size_t i, std::span<const std::uint32_t> raw, std::optional<ShaderRecompiler::DescriptorImageShape> shape, bool depthCompare, bool table, OwnRefreshFallback fallback) {
++        static const bool disabled = std::getenv("APS5_NO_T1_LOOKUP") != nullptr;
++        if (disabled) return fallback;
++        std::array<std::uint32_t, 8> narrowed{};
++        const auto words = firstLayerWords(raw, shape, narrowed, false);
++        const auto resource = DecodeTextureResource(words);
++        const VkImageViewType viewType = shape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
++        auto& log = lookupLog();
++        const auto logged = log.size();
++        const bool describe = T1Times() && textures[i]->SharedStorageSource() != nullptr;
++        const auto surfaceBytes = static_cast<std::size_t>(validatedTextures[i].bytes);
++        const auto describeStart = describe ? GuestMemory::SteadyNanoseconds() : 0;
++        const auto describeVersion = describe ? textures[i]->SharedStorageSource()->Version() : 0;
++        const auto describeGeneration = describe ? textures[i]->SharedStorageSource()->GenerationFor(resource.baseAddress, surfaceBytes) : 0;
++        thread_local std::string* pendingBeforeSlot = nullptr;
++        auto& pendingBefore = ShaderRecompiler::ThreadOwned(pendingBeforeSlot);
++        if (describe) pendingBefore = StorageTexture::DescribePending(resource.baseAddress, surfaceBytes);
++        const T1Timer lookupTimer(textures[i]->SharedStorageSource() != nullptr ? T1Step::LookupView : T1Step::LookupSnapshot, resource.baseAddress);
++        std::shared_ptr<Texture> current;
++        if (table) current = cachedTexture(context, words, resource, ViewComponents(resource), 0, depthCompare, viewType);
++        else current = cachedTexture(context, words, resource, ViewComponents(resource), 0, depthCompare, viewType, layerRowsBinding(shape, resource, depthCompare));
++        const bool recorded = log.size() > logged && log.back().object == textures[i].get();
++        if (describe && GuestMemory::SteadyNanoseconds() - describeStart > 2000000ull) {
++            static std::atomic<std::uint64_t> described{0};
++            const auto count = described.fetch_add(1, std::memory_order_relaxed);
++            if (count < 60 || count % 500u < 4u) {
++                const auto& source = *textures[i]->SharedStorageSource();
++                const auto& own = source.Descriptor();
++                std::fprintf(stderr, "[t1-slow] %llu: 0x%llx+0x%zx %ux%u fmt %u tile %d dim %d levels %u-%u dcc 0x%llx texture %p (table %d) took %.1f ms; source %p 0x%llx+0x%llx %ux%u fmt %u tile %d levels %u-%u dcc 0x%llx version %llu->%llu generation %llu->%llu imported %d; pending before:%s; after:%s\n", static_cast<unsigned long long>(count), static_cast<unsigned long long>(resource.baseAddress), surfaceBytes, resource.width, resource.height, static_cast<unsigned>(resource.format), static_cast<int>(resource.tileMode), static_cast<int>(resource.dimension), resource.baseLevel, resource.lastLevel, static_cast<unsigned long long>(resource.dccAddress), static_cast<const void*>(textures[i].get()), table ? 1 : 0, static_cast<double>(GuestMemory::SteadyNanoseconds() - describeStart) / 1e6, static_cast<const void*>(&source), static_cast<unsigned long long>(own.baseAddress), static_cast<unsigned long long>(source.GuestBytes()), own.width, own.height, static_cast<unsigned>(own.format), static_cast<int>(own.tileMode), own.baseLevel, own.lastLevel, static_cast<unsigned long long>(own.dccAddress), static_cast<unsigned long long>(describeVersion), static_cast<unsigned long long>(source.Version()), static_cast<unsigned long long>(describeGeneration), static_cast<unsigned long long>(source.GenerationFor(resource.baseAddress, surfaceBytes)), SampledFromStorageEligible(context, resource, surfaceBytes) ? 1 : 0, pendingBefore.c_str(), StorageTexture::DescribePending(resource.baseAddress, surfaceBytes).c_str());
++            }
++        }
++        auto& surface = validatedTextures[i];
++        const bool same = current == textures[i] && recorded && !log.back().depth;
++        if (same) {
++            const auto& found = log.back();
++            surface = {found.resource, found.bytes, found.keys, found.generation, 0, found.source, found.depth, true, found.committedGeneration, found.committed, false, found.lookup};
++        }
++        if (log.size() > logged) log.erase(log.begin() + static_cast<std::ptrdiff_t>(logged), log.end());
++        overlap.lookedUp = same;
++        return same ? OwnRefreshFallback::Count : fallback;
++    };
++    const auto refreshView = [&](std::size_t i, PendingOverlap& overlap, std::span<const std::uint32_t> raw, std::optional<ShaderRecompiler::DescriptorImageShape> shape, bool depthCompare, bool table) {
+         const auto& surface = validatedTextures[i];
+         const auto& source = textures[i]->SharedStorageSource();
+-        if (source == nullptr || source.get() != surface.source) return OwnRefreshFallback::Snapshot;
+-        if (!source->Cached()) return OwnRefreshFallback::Uncached;
++        if (source == nullptr || source.get() != surface.source) return lookedUp(overlap, i, raw, shape, depthCompare, table, OwnRefreshFallback::Snapshot);
++        if (!source->Cached()) return uncached(0);
+         if (!StorageImageServesKeys(*source, surface.resource.dccAddress)) return OwnRefreshFallback::Keys;
+         const auto address = surface.resource.baseAddress;
+         const auto bytes = static_cast<std::size_t>(surface.bytes);
+@@ -4036,16 +4671,20 @@ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span
+             if (found != source) return OwnRefreshFallback::ForeignView;
+             if (!GuestMemory::UnchangedSince(address, bytes, source->GenerationFor(address, bytes))) {
+                 countOwnRefresh(false);
++                const T1Timer refreshTimer(T1Step::ViewKeep, address);
+                 refreshForView(*source, surface.resource);
+             }
+             return OwnRefreshFallback::Count;
+         }
+-        if (!imported) return OwnRefreshFallback::NotImported;
+-        if (!overlap.sourceEligible) return OwnRefreshFallback::SurfaceKey;
++        if (!imported) return lookedUp(overlap, i, raw, shape, depthCompare, table, OwnRefreshFallback::NotImported);
++        if (!overlap.sourceEligible) return lookedUp(overlap, i, raw, shape, depthCompare, table, OwnRefreshFallback::SurfaceKey);
+         countOwnRefresh(false);
+         // The cache's image of the key is this source while it is cached (an entry is replaced
+         // only after its image left the cache), so the lookup would refresh and return it.
+-        source->Refresh();
++        {
++            const T1Timer refreshTimer(T1Step::ViewRefresh, address);
++            source->Refresh();
++        }
+         overlap.sourceRefreshed = true;
+         return OwnRefreshFallback::Count;
+     };
+@@ -4053,33 +4692,34 @@ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span
+     // refreshed; the key is the element's words', which mapped to this image at the build.
+     const auto refreshStorage = [&](std::size_t i) {
+         auto& image = storageTextures[i];
+-        if (image == nullptr || !image->Cached()) return OwnRefreshFallback::Uncached;
++        if (image == nullptr || !image->Cached()) return uncached(1);
+         if (i >= storageKeys.size() || !StorageImageServesKeys(*image, storageKeys[i])) return OwnRefreshFallback::Keys;
+         countOwnRefresh(true);
++        const T1Timer refreshTimer(T1Step::StorageRefresh, image->Descriptor().baseAddress);
+         image->Refresh();
+         return OwnRefreshFallback::Count;
+     };
+     std::size_t textureIndex = 0;
+     std::size_t storageIndex = 0;
+     for (const auto& shader : shaders) {
+-        if (shader.program == nullptr) return OwnRefreshFallback::Uncached;
++        if (shader.program == nullptr) return uncached(2);
+         for (const auto& binding : shader.program->bindings) {
+             if (binding.role != ShaderRecompiler::DescriptorRole::GuestImages) continue;
+             if (binding.kind == ShaderRecompiler::DescriptorKind::SampledImage) {
+                 for (std::uint32_t element = 0; element < binding.count; ++element) {
+                     const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                     if (IsNullSampledTextureResource(words)) continue;
+-                    if (textureIndex >= textures.size()) return OwnRefreshFallback::Uncached;
++                    if (textureIndex >= textures.size()) return uncached(3);
+                     const auto index = textureIndex++;
+                     const auto overlap = listed(index, false);
+                     if (overlap == overlapping.end()) continue;
+-                    if (const auto fallback = refreshView(index, *overlap, !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element)); fallback != OwnRefreshFallback::Count) return fallback;
++                    if (const auto fallback = refreshView(index, *overlap, words, binding.imageShape, !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element), false); fallback != OwnRefreshFallback::Count) return fallback;
+                 }
+             } else if (binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) {
+                 for (std::uint32_t element = 0; element < binding.count; ++element) {
+                     const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                     if (IsNullTextureResource(words)) continue;
+-                    if (storageIndex >= storageTextures.size()) return OwnRefreshFallback::Uncached;
++                    if (storageIndex >= storageTextures.size()) return uncached(4);
+                     const auto index = storageIndex++;
+                     if (listed(index, true) == overlapping.end()) continue;
+                     if (const auto fallback = refreshStorage(index); fallback != OwnRefreshFallback::Count) return fallback;
+@@ -4089,17 +4729,32 @@ ShaderResources::OwnRefreshFallback ShaderResources::refreshOwnObjects(std::span
+     }
+     for (const auto& table : tableStages) {
+         const auto* images = table.elementTextures.empty() ? nullptr : tableImages(shaders, table.stage);
++        // The walk checks which variant each entry borrows as well; the fast proof does not.
++        {
++            const T1Timer representativesTimer(T1Step::Representatives);
++            if (images != nullptr && !table.representatives.empty() && table.representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return OwnRefreshFallback::Rerun;
++        }
+         for (std::size_t element = 0; element < table.elementTextures.size(); ++element) {
+             const auto index = table.elementTextures[element];
+             if (index == std::numeric_limits<std::size_t>::max()) continue;
+             if (!table.representatives.empty() && table.representatives[element] != NoRepresentative) continue;
+-            if (index != textureIndex++ || index >= textures.size()) return OwnRefreshFallback::Uncached;
++            // The index names the texture whatever order the entries were placed in: a one-layer array
++            // entry served by another entry's texture comes after every other one (arrayPartners).
++            // APS5_NO_T1_UNORDERED=1 requires the placing order again.
++            static const bool ordered = std::getenv("APS5_NO_T1_UNORDERED") != nullptr;
++            const bool inOrder = index == textureIndex++;
++            if (!inOrder) outOfOrder = true;
++            if ((ordered && !inOrder) || index >= textures.size()) return uncached(6);
+             const auto overlap = listed(index, false);
+             if (overlap == overlapping.end()) continue;
+-            if (images == nullptr || images->count != table.elementTextures.size()) return OwnRefreshFallback::Uncached;
+-            if (const auto fallback = refreshView(index, *overlap, images->imageDepthCompare.at(element)); fallback != OwnRefreshFallback::Count) return fallback;
++            if (images == nullptr || images->count != table.elementTextures.size()) return uncached(5);
++            if (const auto fallback = refreshView(index, *overlap, std::span<const std::uint32_t>(images->guestDescriptor).subspan(element * 8u, 8u), images->imageShapes.at(element), images->imageDepthCompare.at(element), true); fallback != OwnRefreshFallback::Count) return fallback;
+         }
+     }
++    if (outOfOrder && BuildProfiled()) {
++        static std::atomic<std::uint64_t> passed{0};
++        if (passed.fetch_add(1, std::memory_order_relaxed) % 5000u == 0u) std::fprintf(stderr, "[t1] %llu refreshes passed with table entries out of placing order\n", static_cast<unsigned long long>(passed.load(std::memory_order_relaxed)));
++    }
+     return OwnRefreshFallback::Count;
+ }
+ 
+@@ -4358,7 +5013,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
+             lookupLog().clear();
+             return false;
+         }
+-        validatedTextures[i] = {found->resource, found->bytes, found->keys, found->generation, 0, found->source, found->depth, true, found->committedGeneration, found->committed};
++        validatedTextures[i] = {found->resource, found->bytes, found->keys, found->generation, 0, found->source, found->depth, true, found->committedGeneration, found->committed, false, found->lookup};
+     }
+     lookupLog().clear();
+     return true;
+@@ -4441,6 +5096,20 @@ ShaderResources::IndexOutcome ShaderResources::indexRevalidate(std::span<const C
+         countIndex(IndexCompared, comparedTextures.size());
+         if (!reresolveElements(comparedTextures, replaced)) return fallback();
+     }
++    // A depth plane's texture no surface holds any more is looked up again alone: the full walk
++    // would repeat that lookup together with every other element's.
++    thread_local std::vector<std::size_t>* depthSlot = nullptr;
++    auto& depthElements = ShaderRecompiler::ThreadOwned(depthSlot);
++    depthElements.clear();
++    for (const auto i : check) {
++        if (i >= validatedTextures.size() || !validatedTextures[i].valid || !validatedTextures[i].depth || textures[i] == nullptr) continue;
++        if (!textures[i]->HasReuseLookup() && !DepthSurfaceHolds(context, validatedTextures[i].resource, textures[i].get())) depthElements.push_back(i);
++    }
++    if (!depthElements.empty()) {
++        countIndex(IndexLookedUp, depthElements.size());
++        if (!reresolveElements(depthElements, replaced)) return fallback();
++        std::erase_if(check, [&](std::size_t i) { return std::binary_search(depthElements.begin(), depthElements.end(), i); });
++    }
+     if (!check.empty() || !storageTextures.empty()) {
+         thread_local std::vector<PendingOverlap>* overlappingSlot = nullptr;
+         auto& overlapping = ShaderRecompiler::ThreadOwned(overlappingSlot);
+@@ -4514,6 +5183,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+     if (!reusable || shaders.empty()) return false;
+     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++    std::optional<T1Timer> prologueTimer(std::in_place, T1Step::Prologue);
+     const bool cpuWriters = !GuestMemory::WriteIndexEnabled() || AnyPendingCpuWrites(context);
+     for (const auto& region : directRegions) {
+         static_cast<void>(FlushDepthPlanes(region.begin, static_cast<std::size_t>(region.end - region.begin)));
+@@ -4540,6 +5210,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+         if (report != nullptr) report->failure = ok ? ProofFailure::None : failure;
+         return ok;
+     };
++    prologueTimer.reset();
+     // Loaded before any check (the memo rule of fastRevalidate): kept as the memo only when the
+     // registry did not move through the whole proof, flushes of this call included.
+     const auto serialBefore = StorageTexture::PendingSerial();
+@@ -4547,6 +5218,11 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+     // else by the same lookups as the build (which refresh or replace them as guest memory changed):
+     // they must hand back the very objects the set's views belong to. The build appended them stage
+     // by stage, binding by binding, so the walk repeats that order.
++    bool reportWalk = false;
++    const auto walkFailed = [&](const char* what, std::uint32_t element) {
++        if (reportWalk) std::fprintf(stderr, "[t1] the verifying walk failed at %s, element %u\n", what, element);
++        return false;
++    };
+     const auto fullWalk = [&] {
+         lastFullWalk = std::chrono::steady_clock::now();
+         walkImportGeneration = HostImportSetGeneration();
+@@ -4601,7 +5277,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+             if (images == nullptr || images->count != table.elementTextures.size()) return false;
+             std::vector<std::shared_ptr<Texture>> cached;
+             if (auto* reused = FindReusedTable(context.device, *images, CurrentTableState()); reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
+-                if (!reused->representatives.empty() && reused->representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return false;
++                if (!reused->representatives.empty() && reused->representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return walkFailed("the representatives of a kept table", 0);
+                 logTableLookups(*reused, cached);
+                 auto next = cached.begin();
+                 bool same = true;
+@@ -4612,7 +5288,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+                         same = index == std::numeric_limits<std::size_t>::max();
+                         continue;
+                     }
+-                    if (entry.substitute) continue;
++                    if (entry.substitute || entry.partnered) continue;
+                     if (entry.live) {
+                         if (index == std::numeric_limits<std::size_t>::max()) continue;
+                         same = index == textureIndex && currentTableEntry(*images, element);
+@@ -4624,16 +5300,35 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+                     same = index == textureIndex && textureIndex < textures.size() && textures[textureIndex] == texture;
+                     ++textureIndex;
+                 }
+-                if (!same) return false;
++                for (std::uint32_t element = 0; same && element < images->count; ++element) {
++                    const auto& entry = reused->elements[element];
++                    const auto index = table.elementTextures[element];
++                    if (!entry.partnered || index == std::numeric_limits<std::size_t>::max()) continue;
++                    const auto partner = table.elementTextures[entry.representative];
++                    const bool shared = arrayViewTextures.contains(index) && partner < textures.size() && index < textures.size() && textures[partner] == textures[index];
++                    same = index == textureIndex && (shared || currentTableEntry(*images, element));
++                    ++textureIndex;
++                }
++                if (!same) return walkFailed("an entry of a kept table", 0);
+                 TextureCounts().tablesReused.fetch_add(1, std::memory_order_relaxed);
+                 continue;
+             }
+-            if (!table.representatives.empty() && table.representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return false;
+-            for (std::uint32_t element = 0; element < images->count; ++element) {
+-                if (table.elementTextures[element] == std::numeric_limits<std::size_t>::max()) continue;
+-                if (!table.representatives.empty() && table.representatives[element] != NoRepresentative) continue;
+-                if (table.elementTextures[element] != textureIndex || !currentTableEntry(*images, element)) return false;
+-                ++textureIndex;
++            if (!table.representatives.empty() && table.representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return walkFailed("the representatives of a table", 0);
++            // As the build places them: an array entry served by another entry's texture comes last.
++            const auto partners = images->count > 1 ? arrayPartners(*images, table.elementBase, context.imageTableCapacity) : std::vector<std::uint32_t>{};
++            for (const bool last : {false, true}) {
++                if (last && partners.empty()) break;
++                for (std::uint32_t element = 0; element < images->count; ++element) {
++                    const auto index = table.elementTextures[element];
++                    if (index == std::numeric_limits<std::size_t>::max()) continue;
++                    if (!table.representatives.empty() && table.representatives[element] != NoRepresentative) continue;
++                    const bool partnered = !partners.empty() && partners[element] != NoRepresentative;
++                    if (partnered != last) continue;
++                    const auto partner = partnered ? table.elementTextures[partners[element]] : std::numeric_limits<std::size_t>::max();
++                    const bool shared = arrayViewTextures.contains(index) && partner < textures.size() && index < textures.size() && textures[partner] == textures[index];
++                    if (index != textureIndex || !(shared || currentTableEntry(*images, element))) return walkFailed("an entry of a table resolved again", element);
++                    ++textureIndex;
++                }
+             }
+         }
+         if (textureIndex != textures.size() || storageIndex != storageTextures.size()) return false;
+@@ -4659,7 +5354,12 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+             if (writeSubscription != nullptr) indexBaseline = GuestMemory::SubscriptionGeneration(*writeSubscription);
+         }
+     }
+-    bool fast = indexProved || (!noFast && fastRevalidate(serialBefore, refreshed, reason, overlapping, accepted));
++    bool fast = indexProved;
++    if (!fast && !noFast) {
++        T1Timer fastTimer(T1Step::FastFailed);
++        fast = fastRevalidate(serialBefore, refreshed, reason, overlapping, accepted);
++        if (fast) fastTimer.Become(T1Step::FastPass);
++    }
+     // T1 (design_cpu_final M3, rule RT1): a Pending failure whose overlapping images are foreign
+     // to the surfaces is resolved by the own objects' refresh (what the walk's lookups would do to
+     // them) and the fast proof run again, which is then authoritative (it accepts what stays
+@@ -4671,12 +5371,48 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+         if (!OwnImageRefreshEnabled()) fallback = OwnRefreshFallback::Disabled;
+         else {
+             refreshed = overlapping;
++            const T1Timer refreshAllTimer(T1Step::RefreshAll);
+             fallback = refreshOwnObjects(shaders, refreshed);
+         }
+-        if (fallback == OwnRefreshFallback::Count) {
+-            fast = fastRevalidate(serialBefore, refreshed, reason, overlapping, accepted);
+-            if (fast) ownRefreshed = true;
+-            else fallback = OwnRefreshFallback::Rerun;
++        // One element's lookup may flush or write over another's surface: what is still pending after
++        // the re-run is refreshed once more, with the elements of the first round (APS5_NO_T1_ROUNDS=1).
++        static const bool rounds = std::getenv("APS5_NO_T1_ROUNDS") == nullptr;
++        for (int round = 0; fallback == OwnRefreshFallback::Count; ++round) {
++            {
++                T1Timer rerunTimer(T1Step::RerunFailed);
++                fast = fastRevalidate(serialBefore, refreshed, reason, overlapping, accepted);
++                if (fast) rerunTimer.Become(T1Step::RerunPass);
++            }
++            if (fast) {
++                ownRefreshed = true;
++                break;
++            }
++            if (!rounds || round == 2 || reason != FastFail::Pending || overlapping.empty()) {
++                fallback = OwnRefreshFallback::Rerun;
++                if (profile) {
++                    static std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(FastFail::Count) + 1> failures{};
++                    static std::atomic<std::uint64_t> total{0};
++                    failures[static_cast<std::size_t>(reason)].fetch_add(1, std::memory_order_relaxed);
++                    if (total.fetch_add(1, std::memory_order_relaxed) % 1000u == 0u) {
++                        std::string text;
++                        for (const auto& count : failures) text += " " + std::to_string(count.load(std::memory_order_relaxed));
++                        std::string still;
++                        for (std::size_t k = 0; k < overlapping.size() && k < 4; ++k) {
++                            const auto& entry = overlapping[k];
++                            const auto address = entry.storage ? storageTextures[entry.element]->Descriptor().baseAddress : validatedTextures[entry.element].resource.baseAddress;
++                            still += std::string(entry.storage ? " storage" : validatedTextures[entry.element].source != nullptr ? " view" : " snapshot") + " 0x" + HexText(address);
++                        }
++                        std::fprintf(stderr, "[t1] re-run failures by reason (cumulative, enum order):%s; last (round %d, reason %zu) over%s\n", text.c_str(), round, static_cast<std::size_t>(reason), still.c_str());
++                    }
++                }
++                break;
++            }
++            for (const auto& overlap : overlapping) {
++                const auto known = std::find_if(refreshed.begin(), refreshed.end(), [&](const PendingOverlap& entry) { return entry.element == overlap.element && entry.storage == overlap.storage; });
++                if (known == refreshed.end()) refreshed.push_back(overlap);
++            }
++            const T1Timer refreshAllTimer(T1Step::RefreshAll);
++            fallback = refreshOwnObjects(shaders, refreshed);
+         }
+         if (fallback != OwnRefreshFallback::Count) countOwnRefreshFallback(fallback);
+     }
+@@ -4692,7 +5428,10 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+     if (!fast) {
+         countFullWalk(reason);
+         const auto walkStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+-        const bool walked = fullWalk();
++        const bool walked = [&] {
++            const T1Timer walkTimer(T1Step::Walk);
++            return fullWalk();
++        }();
+         countFullWalkTime(reason, walkStart);
+         if (!walked) {
+             const auto failure = [&] {
+@@ -4719,12 +5458,15 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
+                 if (surface.source != nullptr) versions.emplace_back(surface.source, surface.source->Version());
+             }
+             for (const auto& image : storageTextures) versions.emplace_back(image.get(), image->Version());
++            reportWalk = true;
+             const bool same = fullWalk();
+             const auto moved = std::find_if(versions.begin(), versions.end(), [](const auto& entry) { return entry.first->Version() != entry.second; });
+             if (!same || moved != versions.end()) {
+                 std::fprintf(stderr, "[rescache] APS5_VERIFY_PROOFS: the T1 proof (%s) disagrees with the full walk (%s)\n", ownRefreshed ? "own-object refresh" : "accepted overlap", !same ? "another object" : "an upload");
+                 std::fflush(stderr);
+-                std::abort();
++                static const bool keepGoing = std::getenv("APS5_VERIFY_PROOFS_REPORT") != nullptr;
++                if (!keepGoing) std::abort();
++                if (!same) return finish(false, false);
+             }
+             if (profile) Revalidations().proofsVerified.fetch_add(1, std::memory_order_relaxed);
+         }
+@@ -5280,7 +6022,7 @@ namespace {
+ std::size_t KeptSets() {
+     static const std::size_t count = [] {
+         const char* text = std::getenv("APS5_KEPT_DESCRIPTOR_SETS");
+-        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{8};
++        return text != nullptr ? static_cast<std::size_t>(std::strtoull(text, nullptr, 10)) : std::size_t{32};
+     }();
+     return count;
+ }
+@@ -5377,7 +6119,15 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
+             ++stats.sets;
+             return reused;
+         }
+-        const auto pool = CreateSetPool(context, sizes, updateAfterBind);
++        VkDescriptorPool pool = VK_NULL_HANDLE;
++        try {
++            pool = CreateSetPool(context, sizes, updateAfterBind);
++        } catch (const std::runtime_error&) {
++            std::fprintf(stderr, "[descriptors] out of memory with %zu dedicated pools live, %zu kept, %zu chain pools; dropping the kept ones\n", dedicated.size(), kept.size(), pools.size());
++            for (const auto& set : kept) destroyPool(context.device, set.pool, nullptr);
++            kept.clear();
++            pool = CreateSetPool(context, sizes, updateAfterBind);
++        }
+         allocation.descriptorPool = pool;
+         VkDescriptorSet set = VK_NULL_HANDLE;
+         const auto result = allocate(context.device, &allocation, &set);
+@@ -5386,6 +6136,7 @@ DescriptorCache::SetAllocation DescriptorCache::Allocate(VkDescriptorSetLayout l
+             Check(result, "vkAllocateDescriptorSets");
+         }
+         dedicated.push_back(pool);
++        for (const auto& size : sizes) stats.largestDedicated = std::max<std::uint64_t>(stats.largestDedicated, size.descriptorCount);
+         ++stats.dedicatedPools;
+         ++stats.sets;
+         return {set, pool, 0, updateAfterBind, layout, std::vector<VkDescriptorPoolSize>(sizes.begin(), sizes.end()), variableCount, {}};
+@@ -5438,6 +6189,12 @@ DescriptorCache::SetAllocation DescriptorCache::AllocateRewritten(VkDescriptorSe
+ 
+ void DescriptorCache::Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept {
+     if (allocation.set == VK_NULL_HANDLE || allocation.pool == VK_NULL_HANDLE) return;
++    // A set with a pool of its own is sized for its image table (~1 MiB for a bindless one) and only
++    // fits a table of exactly that size: the bounded kept list takes it, not the per-size lists.
++    if (allocation.layout != VK_NULL_HANDLE) {
++        Free(allocation);
++        return;
++    }
+     {
+         std::lock_guard lock(mutex);
+         try {
+@@ -5482,7 +6239,10 @@ void DescriptorCache::Free(const SetAllocation& allocation, std::shared_ptr<cons
+ 
+ DescriptorCache::Stats DescriptorCache::Counters() const {
+     std::lock_guard lock(mutex);
+-    return stats;
++    auto result = stats;
++    result.liveDedicated = dedicated.size();
++    result.kept = kept.size();
++    return result;
+ }
+ 
+ std::uint64_t ShaderResources::guestBufferBytes(std::span<const std::uint32_t> words) const {
+@@ -6274,14 +7034,37 @@ void noteVariantSurface(std::uint64_t address, std::size_t members, const GuestT
+     std::fprintf(stderr, "[textures] surface 0x%llx has %zu dynamic-resolution variants in one image table; they share the %ux%u texture (chosen by %s)\n", static_cast<unsigned long long>(address), members, chosen.width, chosen.height, rule);
+ }
+ 
+-std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
+-    struct Member {
+-        std::uint32_t element;
+-        GuestTextureResource resource;
+-    };
++struct VariantMember {
++    std::uint32_t element;
++    GuestTextureResource resource;
++};
++
++struct VariantFamily {
++    std::vector<VariantMember> members;
++    // (member index, guest bytes), one per distinct surface size, largest first (bytes, then
++    // extent, then table order): the first accessible one is the family's largest accessible.
++    std::vector<std::pair<std::size_t, std::uint64_t>> largest;
++};
++
++using VariantFamilies = std::vector<VariantFamily>;
++
++// What an image table's words alone decide, kept across builds: gameplay draws rebuild the same
++// tables of ~17,000 entries, and decoding and grouping them is the same work every time. Only the
++// choice within a family depends on live state (variantRepresentatives makes it on each call).
++struct TableAnalysis {
++    std::vector<std::uint32_t> words;
++    decltype(ShaderRecompiler::DescriptorBinding::imageWritten) written;
++    std::vector<ShaderRecompiler::DescriptorImageShape> shapes;
++    std::uint64_t limit = 0;
++    std::uint64_t used = 0;
++    VariantFamilies families;
++    std::optional<std::vector<std::pair<std::uint32_t, std::uint32_t>>> partners;
++};
++
++VariantFamilies findVariantFamilies(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t limit) {
+     using FamilyKey = std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t>;
+-    std::map<FamilyKey, std::vector<Member>> families;
+-    for (std::uint32_t element = 0; element < binding.count && elementBase + element < capacity; ++element) {
++    std::map<FamilyKey, std::vector<VariantMember>> families;
++    for (std::uint32_t element = 0; element < limit; ++element) {
+         if (element < binding.imageWritten.size() && binding.imageWritten[element]) continue;
+         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+         GuestTextureResource resource{};
+@@ -6294,11 +7077,69 @@ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderR
+         const FamilyKey key{resource.baseAddress, resource.pipeBankXor, resource.format, static_cast<std::uint32_t>(resource.tileMode), static_cast<std::uint32_t>(resource.dimension), resource.mipCount, resource.baseLevel, resource.lastLevel, resource.depthOrLastArray, resource.baseArray};
+         families[key].push_back({element, resource});
+     }
++    VariantFamilies varying;
++    for (auto& [key, members] : families) {
++        const auto& first = members.front().resource;
++        if (std::none_of(members.begin(), members.end(), [&](const VariantMember& member) { return member.resource.width != first.width || member.resource.height != first.height; })) continue;
++        VariantFamily family{std::move(members), {}};
++        const auto extent = [&](std::size_t index) { return static_cast<std::uint64_t>(family.members[index].resource.width) * family.members[index].resource.height; };
++        std::set<std::pair<std::uint64_t, std::uint64_t>> sizes;
++        for (std::size_t index = 0; index < family.members.size(); ++index) {
++            try {
++                const auto bytes = DescribeSurface(family.members[index].resource).guestBytes;
++                if (bytes != 0 && sizes.emplace(bytes, extent(index)).second) family.largest.emplace_back(index, bytes);
++            } catch (const std::runtime_error&) {
++            }
++        }
++        std::stable_sort(family.largest.begin(), family.largest.end(), [&](const auto& left, const auto& right) { return left.second != right.second ? left.second > right.second : extent(left.first) > extent(right.first); });
++        varying.push_back(std::move(family));
++    }
++    return varying;
++}
++
++// Candidate (element, partner) pairs; arrayPartners applies the depth-compare condition.
++std::vector<std::pair<std::uint32_t, std::uint32_t>> findPartnerPairs(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t limit);
++
++// Per thread, so no lock. The words are compared in full: a hash alone never decides a hit.
++TableAnalysis& analyzeTable(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t limit) {
++    constexpr std::size_t MaxKept = 8;
++    thread_local std::vector<std::unique_ptr<TableAnalysis>>* slot = nullptr;
++    auto& kept = ShaderRecompiler::ThreadOwned(slot);
++    thread_local std::uint64_t clock = 0;
++    ++clock;
++    for (auto& entry : kept) {
++        if (entry->limit != limit || entry->words.size() != binding.guestDescriptor.size() || entry->written != binding.imageWritten || entry->shapes != binding.imageShapes) continue;
++        if (!std::equal(entry->words.begin(), entry->words.end(), binding.guestDescriptor.begin())) continue;
++        entry->used = clock;
++        return *entry;
++    }
++    auto fresh = std::make_unique<TableAnalysis>();
++    fresh->words.assign(binding.guestDescriptor.begin(), binding.guestDescriptor.end());
++    fresh->written = binding.imageWritten;
++    fresh->shapes.assign(binding.imageShapes.begin(), binding.imageShapes.end());
++    fresh->limit = limit;
++    fresh->used = clock;
++    fresh->families = findVariantFamilies(binding, limit);
++    if (kept.size() < MaxKept) {
++        kept.push_back(std::move(fresh));
++        return *kept.back();
++    }
++    auto& oldest = *std::min_element(kept.begin(), kept.end(), [](const auto& a, const auto& b) { return a->used < b->used; });
++    oldest = std::move(fresh);
++    return *oldest;
++}
++
++std::uint64_t tableLimit(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
++    return elementBase >= capacity ? 0u : std::min<std::uint64_t>(binding.count, capacity - elementBase);
++}
++
++std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
++    using Member = VariantMember;
++    const auto& families = analyzeTable(binding, tableLimit(binding, elementBase, capacity)).families;
+     std::vector<std::uint32_t> representatives;
+-    for (const auto& [key, members] : families) {
++    for (const auto& family : families) {
++        const auto& members = family.members;
+         const auto& first = members.front().resource;
+-        const auto otherExtent = [&](const Member& member) { return member.resource.width != first.width || member.resource.height != first.height; };
+-        if (std::none_of(members.begin(), members.end(), otherExtent)) continue;
+         const auto withExtent = [&](std::uint32_t width, std::uint32_t height) {
+             return std::find_if(members.begin(), members.end(), [&](const Member& member) { return member.resource.width == width && member.resource.height == height; });
+         };
+@@ -6311,18 +7152,14 @@ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderR
+         }
+         if (chosen == members.end()) {
+             rule = "largest accessible";
+-            std::uint64_t chosenBytes = 0;
+-            std::uint64_t chosenExtent = 0;
+-            for (auto member = members.begin(); member != members.end(); ++member) {
++            for (const auto& [index, bytes] : family.largest) {
+                 try {
+-                    const auto bytes = DescribeSurface(member->resource).guestBytes;
+-                    const auto extent = static_cast<std::uint64_t>(member->resource.width) * member->resource.height;
+-                    if (bytes < chosenBytes || (bytes == chosenBytes && extent <= chosenExtent) || !GuestMemory::Accessible(reinterpret_cast<const void*>(member->resource.baseAddress), static_cast<std::size_t>(bytes))) continue;
+-                    chosen = member;
+-                    chosenBytes = bytes;
+-                    chosenExtent = extent;
++                    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(first.baseAddress), static_cast<std::size_t>(bytes))) continue;
+                 } catch (const std::runtime_error&) {
++                    continue;
+                 }
++                chosen = members.begin() + static_cast<std::ptrdiff_t>(index);
++                break;
+             }
+             if (chosen == members.end()) continue;
+         }
+@@ -6337,14 +7174,14 @@ std::vector<std::uint32_t> variantRepresentatives(VkDevice device, const ShaderR
+     return representatives;
+ }
+ 
+-std::vector<std::uint32_t> arrayPartners(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
++std::vector<std::pair<std::uint32_t, std::uint32_t>> findPartnerPairs(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t limit) {
+     struct Candidate {
+         std::uint32_t element;
+         std::array<std::uint32_t, 8> key;
+     };
+     std::map<std::array<std::uint32_t, 8>, std::uint32_t> flat;
+     std::vector<Candidate> arrays;
+-    for (std::uint32_t element = 0; element < binding.count && elementBase + element < capacity; ++element) {
++    for (std::uint32_t element = 0; element < limit; ++element) {
+         if (element < binding.imageWritten.size() && binding.imageWritten[element]) continue;
+         const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+         GuestTextureResource resource{};
+@@ -6361,12 +7198,23 @@ std::vector<std::uint32_t> arrayPartners(const ShaderRecompiler::DescriptorBindi
+         if (shape == ShaderRecompiler::DescriptorImageShape::Image2D && resource.dimension == TextureDimension::k2D) flat.emplace(key, element);
+         else if (shape == ShaderRecompiler::DescriptorImageShape::Image2DArray && resource.dimension == TextureDimension::k2DArray && resource.baseArray == 0u && resource.depthOrLastArray == 0u) arrays.push_back({element, key});
+     }
+-    std::vector<std::uint32_t> partners;
++    std::vector<std::pair<std::uint32_t, std::uint32_t>> pairs;
+     for (const auto& candidate : arrays) {
+         const auto found = flat.find(candidate.key);
+-        if (found == flat.end() || binding.imageDepthCompare.at(candidate.element) != binding.imageDepthCompare.at(found->second)) continue;
++        if (found != flat.end()) pairs.emplace_back(candidate.element, found->second);
++    }
++    return pairs;
++}
++
++std::vector<std::uint32_t> arrayPartners(const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t elementBase, std::uint64_t capacity) {
++    const auto limit = tableLimit(binding, elementBase, capacity);
++    auto& analysis = analyzeTable(binding, limit);
++    if (!analysis.partners) analysis.partners = findPartnerPairs(binding, limit);
++    std::vector<std::uint32_t> partners;
++    for (const auto& [element, partner] : *analysis.partners) {
++        if (binding.imageDepthCompare.at(element) != binding.imageDepthCompare.at(partner)) continue;
+         if (partners.empty()) partners.assign(binding.count, NoRepresentative);
+-        partners[candidate.element] = found->second;
++        partners[element] = partner;
+     }
+     return partners;
+ }
+@@ -6512,6 +7360,7 @@ void ShaderResources::resolveImageTables() {
+         const auto state = CurrentTableState();
+         std::vector<std::shared_ptr<Texture>> cached;
+         const bool storageTable = std::find(binding.imageWritten.begin(), binding.imageWritten.end(), true) != binding.imageWritten.end();
++        const auto tableOutcome = TableStats() ? ClassifyTable(context.device, binding, state) : TableOutcome::NewWords;
+         auto* reused = storageTable || item == nullptr ? nullptr : FindReusedTable(context.device, binding, state);
+         if (reused != nullptr && AnyPendingCpuWrites(context)) {
+             bool landed = false;
+@@ -6535,7 +7384,7 @@ void ShaderResources::resolveImageTables() {
+                     table.map[faults + element] = rejectTableElement(table, words, capacityMessage());
+                 } else if (entry.rejected) {
+                     table.map[faults + element] = rejectTableElement(table, words, entry.message);
+-                } else if (entry.substitute) {
++                } else if (entry.substitute || entry.partnered) {
+                     continue;
+                 } else if (entry.live) {
+                     auto message = resolveLive(element, words);
+@@ -6551,6 +7400,37 @@ void ShaderResources::resolveImageTables() {
+                     }
+                 }
+             }
++            for (std::uint32_t element = 0; element < binding.count; ++element) {
++                const auto& entry = reused->elements[element];
++                if (!entry.partnered || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
++                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
++                const auto index = table.elementTextures[entry.representative];
++                if (index == std::numeric_limits<std::size_t>::max() || textures[index] == nullptr || !textures[index]->HasArrayView()) {
++                    auto message = resolveLive(element, words);
++                    if (!replay) reused->bound[element] = std::move(message);
++                    continue;
++                }
++                const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
++                const auto& partner = decodedImage(context.device, partnerWords);
++                const auto partnerResource = partner.resource;
++                const auto partnerBytes = partner.guestBytes;
++                // Shares the partner's object: `textures` may grow in place(), so a copy is passed.
++                auto texture = textures[index];
++                bool refused = false;
++                if (replay && !reused->bound[element].empty()) {
++                    table.map[faults + element] = rejectTableElement(table, words, reused->bound[element]);
++                    refused = true;
++                } else if (replay) {
++                    place(element, std::move(texture), partnerResource, partnerBytes, false);
++                } else {
++                    reused->bound[element] = bind(element, words, std::move(texture), partnerResource, partnerBytes, false);
++                    refused = !reused->bound[element].empty();
++                }
++                if (!refused) {
++                    arrayViewTextures.insert(textures.size() - 1u);
++                    counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
++                }
++            }
+             for (std::uint32_t element = 0; element < binding.count; ++element) {
+                 const auto& entry = reused->elements[element];
+                 if (!entry.substitute || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
+@@ -6572,7 +7452,41 @@ void ShaderResources::resolveImageTables() {
+                 reused->samplers = samplerKey;
+                 reused->replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
+             }
++            ++reused->uses;
++            if (VerifyTableKeep()) {
++                const auto serialBefore = StorageTexture::PendingSerial();
++                for (std::uint32_t element = 0; element < binding.count; ++element) {
++                    const auto& entry = reused->elements[element];
++                    const auto index = table.elementTextures[element];
++                    if (entry.rejected || entry.live || entry.substitute || entry.partnered || index == std::numeric_limits<std::size_t>::max()) continue;
++                    const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
++                    const auto expected = lookupSampled(element, prepareSampled(element, words, decodeEntry(element, words)));
++                    CountTable(TableVerified);
++                    if (expected != textures[index]) {
++                        CountTable(TableMismatch);
++                        const auto& log = lookupLog();
++                        const auto* looked = log.empty() ? nullptr : &log.back();
++                        std::size_t query = 0;
++                        for (std::uint32_t before = 0; before < element; ++before) {
++                            const auto& other = reused->elements[before];
++                            if (!other.rejected && !other.live && !other.substitute) ++query;
++                        }
++                        const auto& proof = reused->queries[query];
++                        std::uint32_t aliases = 0;
++                        std::uint32_t liveAliases = 0;
++                        for (std::uint32_t other = 0; other < binding.count; ++other) {
++                            if (other == element) continue;
++                            const auto otherWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(other) * 8u, 8u);
++                            if (decodedImage(context.device, otherWords).resource.baseAddress != entry.resource.baseAddress) continue;
++                            ++aliases;
++                            if (reused->elements[other].live) ++liveAliases;
++                        }
++                        std::fprintf(stderr, "[table-keep] MISMATCH element %u at 0x%llx %ux%u format %u bytes 0x%llx: expected %s view %d generation %llu keys %u; kept generation %llu unchanged now %d, pending serial table %llu before %llu now %llu, pending overlap now %d, eligible %d, state same %d, epochs kept %llu uses %llu demoted %zu replay %d, aliases %u (%u live)\n", element, static_cast<unsigned long long>(entry.resource.baseAddress), entry.resource.width, entry.resource.height, static_cast<unsigned>(entry.resource.format), static_cast<unsigned long long>(entry.guestBytes), looked != nullptr && looked->object == expected.get() ? "logged" : "unlogged", looked != nullptr && looked->source != nullptr ? 1 : 0, static_cast<unsigned long long>(looked != nullptr ? looked->generation : 0), static_cast<unsigned>(looked != nullptr ? looked->keys : DccKeys::Uncompressed), static_cast<unsigned long long>(proof.generation), GuestMemory::UnchangedSince(proof.address, proof.bytes, proof.generation) ? 1 : 0, static_cast<unsigned long long>(reused->pendingSerial), static_cast<unsigned long long>(serialBefore), static_cast<unsigned long long>(StorageTexture::PendingSerial()), StorageTexture::AnyPendingOverlaps(std::span(&reused->ranges[query], 1)) ? 1 : 0, SampledFromStorageEligible(context, entry.resource, entry.guestBytes) ? 1 : 0, CurrentTableState() == reused->state ? 1 : 0, static_cast<unsigned long long>(reused->epochsKept), static_cast<unsigned long long>(reused->uses), reused->demoted, replay ? 1 : 0, aliases, liveAliases);
++                    }
++                }
++            }
+             (replay ? counters.tablesReplayed : counters.tablesReused).fetch_add(1, std::memory_order_relaxed);
++            if (TableStats()) NoteTable(TableOutcome::Reused, binding, table.elementTextures, textures);
+             continue;
+         }
+         ReusedTable fresh;
+@@ -6588,8 +7502,8 @@ void ShaderResources::resolveImageTables() {
+         std::vector<std::uint32_t> substitutes;
+         const auto partners = binding.count > 1 ? arrayPartners(binding, table.elementBase, context.imageTableCapacity) : std::vector<std::uint32_t>{};
+         std::vector<std::uint32_t> order;
++        if (reusable) fresh.elements.resize(binding.count);
+         if (!partners.empty()) {
+-            reusable = false;
+             order.reserve(binding.count);
+             for (std::uint32_t element = 0; element < binding.count; ++element) {
+                 if (partners[element] == NoRepresentative) order.push_back(element);
+@@ -6612,18 +7526,23 @@ void ShaderResources::resolveImageTables() {
+                     ReusedTableElement substitute;
+                     substitute.substitute = true;
+                     substitute.representative = representatives[element];
+-                    fresh.elements.push_back(std::move(substitute));
++                    fresh.elements[element] = std::move(substitute);
+                 }
+                 substitutes.push_back(element);
+                 continue;
+             }
+-            if (!partners.empty() && partners[element] != NoRepresentative) {
++            const bool partnered = !partners.empty() && partners[element] != NoRepresentative;
++            if (partnered && reusable) {
++                fresh.elements[element].live = true;
++                fresh.elements[element].partnered = true;
++                fresh.elements[element].representative = partners[element];
++            }
++            if (partnered) {
+                 const auto partner = partners[element];
+                 const auto index = table.elementTextures[partner];
+                 if (index != std::numeric_limits<std::size_t>::max() && textures[index] != nullptr && textures[index]->HasArrayView()) {
+                     const auto partnerWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(partner) * 8u, 8u);
+                     const auto partnerResource = DecodeTextureResource(partnerWords);
+-                    reusable = false;
+                     fresh.bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
+                     if (fresh.bound[element].empty()) {
+                         arrayViewTextures.insert(textures.size() - 1u);
+@@ -6640,7 +7559,10 @@ void ShaderResources::resolveImageTables() {
+             }
+             if (!decoded.rejected.empty()) {
+                 table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
+-                if (reusable) fresh.elements.push_back({{}, {}, {}, 0, false, true, decoded.rejected});
++                if (reusable && !partnered) {
++                    fresh.elements[element].rejected = true;
++                    fresh.elements[element].message = decoded.rejected;
++                }
+                 continue;
+             }
+             const auto& resource = decoded.resource;
+@@ -6695,18 +7617,24 @@ void ShaderResources::resolveImageTables() {
+                 texture = lookupSampled(element, sampled);
+             } catch (const std::runtime_error& error) {
+                 table.map[faults + element] = rejectTableElement(table, words, error.what());
+-                if (reusable) fresh.elements.push_back({{}, {}, {}, 0, false, true, error.what()});
++                if (reusable && !partnered && TableKeep()) {
++                    fresh.elements[element].live = true;
++                } else if (reusable && !partnered) {
++                    fresh.elements[element].rejected = true;
++                    fresh.elements[element].message = error.what();
++                }
+                 continue;
+             }
+-            if (reusable) {
++            if (reusable && !partnered) {
+                 const auto& log = lookupLog();
+                 const auto* looked = log.empty() ? nullptr : &log.back();
+                 if (looked != nullptr && looked->object == texture.get() && looked->source == nullptr && looked->generation != 0 && looked->keys == DccKeys::Uncompressed && sampled.resource.dccAddress == 0) {
+-                    fresh.elements.push_back({MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}});
++                    fresh.elements[element] = {MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
+                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
+                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
+                 } else {
+-                    fresh.elements.push_back({{}, {}, {}, 0, firstLayer, false, {}, true});
++                    fresh.elements[element].live = true;
++                    fresh.elements[element].firstLayer = firstLayer;
+                 }
+             }
+             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
+@@ -6719,7 +7647,7 @@ void ShaderResources::resolveImageTables() {
+             const auto source = representativeSources.find(representative);
+             const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, words, textures[index], source->second);
+             if (reusable) {
+-                if (fresh.elements[representative].rejected || source == representativeSources.end()) reusable = false;
++                if (fresh.elements[representative].rejected || fresh.elements[representative].partnered || source == representativeSources.end()) reusable = false;
+                 else fresh.elements[element].representativeResource = source->second;
+             }
+             if (!message.empty()) {
+@@ -6732,10 +7660,16 @@ void ShaderResources::resolveImageTables() {
+             counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+         }
+         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
++        if (TableStats()) NoteTable(tableOutcome, binding, table.elementTextures, textures);
+         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live; });
++        if (!reusable) CountTable(TableNotReusable);
++        else if (!anyKept) CountTable(TableNoneKept);
++        else if (CurrentTableState() != state) CountTable(TableStateDuringBuild);
+         if (reusable && anyKept && CurrentTableState() == state) {
+             const auto serial = StorageTexture::PendingSerial();
+-            if (!StorageTexture::AnyPendingOverlaps(fresh.ranges) && StorageTexture::PendingSerial() == serial) {
++            const bool overlaps = StorageTexture::AnyPendingOverlaps(fresh.ranges);
++            if (overlaps) CountTable(TablePendingOverlap);
++            if ((!overlaps || (TableKeep() && DemotePending(fresh, serial))) && StorageTexture::PendingSerial() == serial) {
+                 fresh.device = context.device;
+                 fresh.state = state;
+                 fresh.pendingSerial = serial;
+@@ -6743,6 +7677,7 @@ void ShaderResources::resolveImageTables() {
+                 fresh.samplers = std::move(samplerKey);
+                 fresh.replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
+                 fresh.representatives = table.representatives;
++                CountTable(TableRemembered);
+                 RememberTable(std::move(fresh), binding);
+             }
+         }
+diff --git a/core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp b/core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp
+index 4686c46e51..5bd0dc13d5 100644
+--- a/core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp
++++ b/core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp
+@@ -1446,6 +1446,38 @@ Texture::Texture(const Context& context, VkImage depthImage, VkFormat depthForma
+     firstLayerRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
+ }
+ 
++bool Texture::CanShareImage(const Context& context, const Texture& from, const GuestTextureResource& descriptor) {
++    if (from.owned == nullptr || from.image == VK_NULL_HANDLE || from.storageSource != nullptr || from.source != nullptr || from.perUseCopy != PerUseCopy::None || from.context.device != context.device) return false;
++    if (descriptor.dimension != TextureDimension::k2D && descriptor.dimension != TextureDimension::k2DArray) return false;
++    if (descriptor.baseArray != 0u || descriptor.depthOrLastArray != 0u || IsRepackedTextureFormat(descriptor.format)) return false;
++    const auto format = SampledTextureFormat(context, descriptor.format);
++    if (format != from.viewFormat || (format >= VK_FORMAT_D16_UNORM && format <= VK_FORMAT_D32_SFLOAT_S8_UINT)) return false;
++    return from.viewRange.layers == 1u && (from.viewRange.type == VK_IMAGE_VIEW_TYPE_2D || from.viewRange.type == VK_IMAGE_VIEW_TYPE_2D_ARRAY);
++}
++
++Texture::Texture(const Context& context, const Texture& from, const GuestTextureResource& descriptor, VkComponentMapping components) : context(context), image(from.image), owned(from.owned), layout(from.layout), viewFormat(from.viewFormat) {
++    try {
++        Require(CanShareImage(context, from, descriptor), "texture does not match the image it shares");
++        const auto levels = std::min(descriptor.lastLevel, descriptor.mipCount - 1u) - descriptor.baseLevel + 1u;
++        VkImageViewCreateInfo viewInfo{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
++        viewInfo.image = image;
++        viewInfo.viewType = ViewTypeFor(descriptor.dimension, 1u);
++        viewInfo.format = viewFormat;
++        viewInfo.components = components;
++        viewInfo.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, descriptor.baseLevel, levels, 0, 1};
++        VkImageViewMinLodCreateInfoEXT minLod{VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT};
++        ChainMinLod(context, descriptor, viewInfo, minLod);
++        Check(context.Function<PFN_vkCreateImageView>("vkCreateImageView")(context.device, &viewInfo, nullptr, &view), "vkCreateImageView shared image");
++        viewRange = {viewInfo.viewType, viewInfo.subresourceRange.levelCount, viewInfo.subresourceRange.layerCount};
++        createFirstLayerView(descriptor, viewInfo);
++        prepareBaseLevelView(descriptor, viewInfo);
++        prepareSrgbView(descriptor, viewInfo);
++    } catch (...) {
++        release();
++        throw;
++    }
++}
++
+ Texture::~Texture() {
+     release();
+ }
+@@ -5651,6 +5683,29 @@ void StorageTexture::releaseUnheldOriginal() {
+     comparedRanges = {};
+ }
+ 
++// Frees `original` where it is only an optimization: the image has no results owed to guest
++// memory, no alias, hand-over or saved-copy state, and its range is write-watched, so a later
++// Refresh still finds changed pages from the write generations and uploads them again (the state
++// a GPU-side clear of watched memory leaves, see the fast-clear path). Callers hold the storage
++// cache mutex (no Refresh runs); the GPU mutex, which every write-back and the unwatch hook take
++// before touching `original`, is required here. Images bound as color targets are skipped
++// (RefreshObligation reads `original` from draw preparation without either lock).
++std::uint64_t StorageTexture::DropHostCopy() {
++    const auto held = original.capacity();
++    if (held == 0 || targetUse.load(std::memory_order_acquire) || !GuestMemory::GpuMutex().HeldByThisThread()) return 0;
++    {
++        auto& pending = Pending();
++        std::lock_guard lock(pending.mutex);
++        if (dirty) return 0;
++    }
++    if (anyLayerPending() || !keptAtUnwatch.empty() || !adoptedSources.empty() || !handedOver.empty() || !borrowedFrom.expired()) return 0;
++    if (std::any_of(savedTicket.begin(), savedTicket.end(), [](std::uint64_t ticket) { return ticket != 0; })) return 0;
++    if (!GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) return 0;
++    layerOriginal.assign(trackedLayers, false);
++    releaseUnheldOriginal();
++    return held - original.capacity();
++}
++
+ void StorageTexture::awaitStoredSave(const std::vector<bool>* layers) {
+     std::uint64_t first = descriptor.baseAddress + guestBytes;
+     std::uint64_t last = descriptor.baseAddress;
+@@ -6363,6 +6418,46 @@ void StorageTexture::BumpPendingSerial() {
+     HostThreadSlot<std::uint64_t, OwnPendingMovesSlot>::Set(OwnPendingMoves() + 1);
+ }
+ 
++bool StorageTexture::OnlyScrambledOverlaps(const GuestTextureResource& viewed, std::uint64_t begin, std::uint64_t end, const StorageTexture* except) {
++    const auto plain = [](const GuestTextureResource& surface) {
++        return surface.dimension == TextureDimension::k2D && surface.baseLevel == 0 && surface.lastLevel == 0 && surface.baseArray == 0 && surface.depthOrLastArray == 0 && surface.dccAddress == 0 && !IsBlockCompressed(surface.format);
++    };
++    if (end <= begin || !plain(viewed)) return false;
++    const auto bytes = static_cast<std::size_t>(end - begin);
++    const auto scrambled = [&](const StorageTexture& texture) {
++        const auto& own = texture.descriptor;
++        return plain(own) && BytesPerElement(own.format) != BytesPerElement(viewed.format) && own.width != viewed.width && own.height != viewed.height;
++    };
++    auto& pending = Pending();
++    std::lock_guard lock(pending.mutex);
++    bool any = false;
++    for (const auto* texture : pending.textures) {
++        if (texture == except || !texture->overlaps(begin, bytes)) continue;
++        if (!scrambled(*texture)) return false;
++        any = true;
++    }
++    for (const auto* texture : pending.flushing) {
++        if (texture != except && texture->overlaps(begin, bytes)) return false;
++    }
++    return any;
++}
++
++std::string StorageTexture::DescribePending(std::uint64_t address, std::size_t bytes) {
++    auto& pending = Pending();
++    std::lock_guard lock(pending.mutex);
++    std::string text;
++    const auto add = [&](const StorageTexture* texture, const char* kind) {
++        if (!texture->overlaps(address, bytes)) return;
++        const auto& own = texture->descriptor;
++        char part[256];
++        std::snprintf(part, sizeof(part), " {%s %p 0x%llx+0x%llx %ux%u fmt %u tile %d dim %d levels %u-%u base array %u depth %u dcc 0x%llx version %llu drawn %d inside %d}", kind, static_cast<const void*>(texture), static_cast<unsigned long long>(own.baseAddress), static_cast<unsigned long long>(texture->guestBytes), own.width, own.height, static_cast<unsigned>(own.format), static_cast<int>(own.tileMode), static_cast<int>(own.dimension), own.baseLevel, own.lastLevel, own.baseArray, own.depthOrLastArray, static_cast<unsigned long long>(own.dccAddress), static_cast<unsigned long long>(texture->Version()), texture->drawnListed ? 1 : 0, texture->pendingUnitInside(address, bytes) ? 1 : 0);
++        text += part;
++    };
++    for (const auto* texture : pending.textures) add(texture, "pending");
++    for (const auto* texture : pending.flushing) add(texture, "flushing");
++    return text.empty() ? " none" : text;
++}
++
+ bool StorageTexture::ScanPending(std::span<PendingQuery> queries) {
+     auto& pending = Pending();
+     std::lock_guard lock(pending.mutex);
+diff --git a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+index fbeb7b5c9f..3b3373e6f7 100644
+--- a/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
++++ b/core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp
+@@ -597,6 +597,8 @@ std::uint32_t VideoOutDriver::GetDisplayResolution() {
+ 
+ void VideoOutDriver::updateDisplayRefreshRate() {
+     const int display = SDL_GetWindowDisplayIndex(window.Handle());
++    // A monitor that sleeps or is unplugged leaves the host without displays; the last mode stays.
++    if (display < 0 && SDL_GetNumVideoDisplays() <= 0 && displayRefreshRate.load() > 0) return;
+     if (display < 0) throw std::runtime_error(std::string("SDL_GetWindowDisplayIndex failed: ") + SDL_GetError());
+     SDL_DisplayMode mode{};
+     if (SDL_GetCurrentDisplayMode(display, &mode) != 0) throw std::runtime_error(std::string("SDL_GetCurrentDisplayMode failed: ") + SDL_GetError());
+diff --git a/core/shader/recompiler/CacheKey.hpp b/core/shader/recompiler/CacheKey.hpp
+index 0c3228419d..30dc25a840 100644
+--- a/core/shader/recompiler/CacheKey.hpp
++++ b/core/shader/recompiler/CacheKey.hpp
+@@ -110,6 +110,8 @@ private:
+     static void appendFallbacks(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+         append(key, request.context.linkedCallFallbacks.size());
+         for (const auto programCounter : request.context.linkedCallFallbacks) append(key, programCounter);
++        append(key, request.context.inertLoadPcs.size());
++        for (const auto programCounter : request.context.inertLoadPcs) append(key, programCounter);
+     }
+ 
+     static void appendMesh(std::vector<std::uint64_t>& key, const RecompileRequest& request) {
+diff --git a/core/shader/recompiler/Optimization/include/Optimization/ResourceMaterializer.hpp b/core/shader/recompiler/Optimization/include/Optimization/ResourceMaterializer.hpp
+index 8c1cc7eff0..2c9fa90f6e 100644
+--- a/core/shader/recompiler/Optimization/include/Optimization/ResourceMaterializer.hpp
++++ b/core/shader/recompiler/Optimization/include/Optimization/ResourceMaterializer.hpp
+@@ -71,6 +71,14 @@ public:
+     using std::runtime_error::runtime_error;
+ };
+ 
++// APS5_INERT_TYPED_READS: a read-only buffer is read through a TYPE 2/3 V#; the shader must be
++// translated again with the vector load at `pc` left out (GuestContext::inertLoadPcs).
++class InertLoadRequired : public std::runtime_error {
++public:
++    InertLoadRequired(const std::string& what, std::uint32_t pc) : std::runtime_error(what), pc(pc) {}
++    std::uint32_t pc;
++};
++
+ class ResourceMaterializer {
+ public:
+     static std::uint32_t EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index);
+diff --git a/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp b/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
+index 9850ba8584..0d80970de4 100644
+--- a/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
++++ b/core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp
+@@ -1817,6 +1817,19 @@ void materializeTables(const IrResourcePlan& plan, ResourceSnapshot& snapshot) {
+             snapshot.buffers.at(i).dwords[1] &= ~0x40000000u;
+             snapshot.buffers.at(i).dwords[3] = 0u;
+         }
++        // APS5_INERT_TYPED_READS: measured on a PS5, vector loads through a TYPE 2/3 V# leave the
++        // destination VGPRs unchanged and do not fault. For a buffer that is only read that way
++        // (no stores, atomics or scalar loads), ask for a translation that leaves the load at its
++        // first use out; each recompile removes one load until the buffer has no accesses left.
++        static const bool inertTypedReads = std::getenv("APS5_INERT_TYPED_READS") != nullptr;
++        if (inertTypedReads && buffer.read && !buffer.written && !buffer.atomic && !buffer.scalar && buffer.imageAlias == BufferResource::NoImageAlias) {
++            const auto type = decodeBufferDescriptor(snapshot.buffers.at(i)).Type();
++            if (type == 2u || type == 3u) {
++                char detail[96];
++                std::snprintf(detail, sizeof(detail), "buffer %u is read through a TYPE %u V# at pc 0x%x", i, type, buffer.firstUsePc);
++                throw InertLoadRequired(detail, buffer.firstUsePc);
++            }
++        }
+         const auto decoded = decodeBufferDescriptor(snapshot.buffers.at(i));
+         if (decoded.Type() != 0u) {
+             const auto& words = snapshot.buffers.at(i).dwords;
+@@ -2993,6 +3006,8 @@ void ResourceMaterializer::Materialize(const IrResourcePlan& program, const SrtR
+                 break;
+             } catch (const ConvertedSampleRequired&) {
+                 throw;
++            } catch (const InertLoadRequired&) {
++                throw;
+             } catch (const std::runtime_error&) {
+                 if (attempt == 2u) throw;
+                 const auto afterImageGeneration = runtime.imageViewGeneration != nullptr ? runtime.imageViewGeneration(runtime.userContext) : 0u;
+diff --git a/core/shader/recompiler/Recompiler.cpp b/core/shader/recompiler/Recompiler.cpp
+index 5e70c4b956..eac4ae236e 100644
+--- a/core/shader/recompiler/Recompiler.cpp
++++ b/core/shader/recompiler/Recompiler.cpp
+@@ -284,6 +284,7 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
+     translateOptions.float32FlushToZero = HardwareFloat32Flush(request);
+     translateOptions.float32FlushDeclared = supports(spv::CapabilityDenormFlushToZero);
+     translateOptions.inputInfo = inputInfo;
++    translateOptions.inertLoadPcs = request.context.inertLoadPcs;
+     translateOptions.float32DenormPreserve = request.target.float32DenormPreserve;
+     translateOptions.float64 = supports(spv::CapabilityFloat64);
+ 
+@@ -449,6 +450,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
+     // points into a registration the driver may replace while the entry lives on.
+     std::vector<std::uint32_t> code;
+     std::vector<std::uint32_t> linkedCallFallbacks;
++    std::vector<std::uint32_t> inertLoadPcs;
+     std::shared_ptr<const IrResourcePlan> plan;
+     std::vector<std::byte> planKey;
+     std::uint64_t planShaderHash = 0;
+@@ -686,6 +688,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
+             source = std::make_shared<SourceEntry>();
+             source->code.assign(request.shader.code.begin(), request.shader.code.end());
+             source->linkedCallFallbacks.assign(request.context.linkedCallFallbacks.begin(), request.context.linkedCallFallbacks.end());
++            source->inertLoadPcs.assign(request.context.inertLoadPcs.begin(), request.context.inertLoadPcs.end());
+             auto& bucket = sources[key];
+             if (!bucket.empty()) {
+                 // A second entry under one key is a code hash collision (or the unhashed key with
+@@ -1707,6 +1710,8 @@ auto CountedCompile(Compile&& compile) {
+         return result;
+     } catch (const ConvertedSampleRequired&) {
+         throw;
++    } catch (const InertLoadRequired&) {
++        throw;
+     } catch (const std::exception&) {
+         NoteFailureOnce();
+         throw;
+@@ -1804,6 +1809,7 @@ RecompileResult recompileOnce(const RecompileRequest& request) {
+ 
+ RecompileResult RecompileImpl(const RecompileRequest& request) {
+     auto current = request;
++    std::vector<std::uint32_t> inertLoadPcs(request.context.inertLoadPcs.begin(), request.context.inertLoadPcs.end());
+     while (true) {
+         try {
+             return recompileOnce(current);
+@@ -1813,6 +1819,10 @@ RecompileResult RecompileImpl(const RecompileRequest& request) {
+         } catch (const LayerRowSamplesRequired&) {
+             if (current.context.layerRowSamples) throw;
+             current.context.layerRowSamples = true;
++        } catch (const InertLoadRequired& required) {
++            if (std::ranges::find(inertLoadPcs, required.pc) != inertLoadPcs.end() || inertLoadPcs.size() >= 64u) throw;
++            inertLoadPcs.push_back(required.pc);
++            current.context.inertLoadPcs = inertLoadPcs;
+         }
+     }
+ }
+@@ -2330,6 +2340,8 @@ auto recompileReporting(const RecompileRequest& request, Impl&& impl) -> decltyp
+         return impl();
+     } catch (const ConvertedSampleRequired&) {
+         throw;
++    } catch (const InertLoadRequired&) {
++        throw;
+     } catch (const std::exception& e) {
+         NoteFailureOnce();
+         constexpr auto requestSerializer = RequestSerializer{};
+@@ -2459,6 +2471,7 @@ std::span<const std::uint32_t> GetPreparedCode(const SourceHandle& handle) {
+ 
+ PreparedShaderInvocation::PreparedShaderInvocation(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle) : request(request), handle(handle) {
+     this->request.context.linkedCallFallbacks = handle->source->linkedCallFallbacks;
++    this->request.context.inertLoadPcs = handle->source->inertLoadPcs;
+ }
+ 
+ std::optional<PreparedShaderInvocation> PreparedShaderInvocation::TryCreate(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle) {
+diff --git a/core/shader/recompiler/Recompiler.hpp b/core/shader/recompiler/Recompiler.hpp
+index c46af2af96..a5dee767d5 100644
+--- a/core/shader/recompiler/Recompiler.hpp
++++ b/core/shader/recompiler/Recompiler.hpp
+@@ -305,6 +305,9 @@ struct GuestContext {
+     MemoryRegionView memory;
+     std::optional<ShaderFloatMode> floatMode;
+     std::span<const std::uint32_t> linkedCallFallbacks;
++    // Program counters of vector buffer loads left out of the translation: loads through a
++    // TYPE 2/3 V#, which leave their destination unchanged on a PS5 (APS5_INERT_TYPED_READS).
++    std::span<const std::uint32_t> inertLoadPcs;
+     bool convertedSamples = false;
+     bool layerRowSamples = false;
+ };
+diff --git a/core/shader/recompiler/Translation/include/Translation/InstructionTranslator.hpp b/core/shader/recompiler/Translation/include/Translation/InstructionTranslator.hpp
+index e51be494fe..2baee0c9d9 100644
+--- a/core/shader/recompiler/Translation/include/Translation/InstructionTranslator.hpp
++++ b/core/shader/recompiler/Translation/include/Translation/InstructionTranslator.hpp
+@@ -9,6 +9,7 @@
+ #include "Translation/EmbeddedVertexFetch.hpp"
+ #include <cstdint>
+ #include <optional>
++#include <span>
+ 
+ namespace ShaderRecompiler {
+ 
+@@ -48,6 +49,9 @@ struct TranslateOptions {
+     std::optional<ShaderFloatMode> floatMode;
+     ShaderStageInputInfo inputInfo;
+     const EmbeddedFetchPlan* embeddedFetch = nullptr;
++    // Vector buffer loads at these program counters are not emitted: their destination VGPRs keep
++    // their values (GuestContext::inertLoadPcs).
++    std::span<const std::uint32_t> inertLoadPcs;
+ };
+ 
+ class InstructionTranslator {
+diff --git a/core/shader/recompiler/Translation/include/Translation/TranslationContext.hpp b/core/shader/recompiler/Translation/include/Translation/TranslationContext.hpp
+index 54cd76e93f..b7be4a608d 100644
+--- a/core/shader/recompiler/Translation/include/Translation/TranslationContext.hpp
++++ b/core/shader/recompiler/Translation/include/Translation/TranslationContext.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include "Translation/InstructionTranslator.hpp"
+ #include "Translation/RoundingMode.hpp"
++#include <algorithm>
+ #include <array>
+ #include <bitset>
+ #include <cstdint>
+@@ -28,6 +29,7 @@ public:
+     void SetEntryRounding(const RoundingState& state) { setRounding(state); }
+     void SetNativeFloat16(bool enabled, bool fma, bool hostNans) { nativeFloat16 = enabled; nativeFloat16Fma = enabled && fma; float16HostNans = enabled && hostNans; }
+     void SetNativeInteger16(bool enabled) { nativeInteger16 = enabled; }
++    void SetInertLoadPcs(std::span<const std::uint32_t> pcs) { inertLoadPcs = pcs; }
+     void SetFloat32DenormPreserve(bool enabled) { float32DenormPreserve = enabled; }
+     void SetFloat32FlushToZero(bool enabled) { float32FlushToZero = enabled; }
+     void SetFloat32FlushDeclared(bool enabled) { float32FlushDeclared = enabled; }
+@@ -412,6 +414,8 @@ private:
+     bool nativeFloat16Fma = false;
+     bool float16HostNans = false;
+     bool nativeInteger16 = false;
++    std::span<const std::uint32_t> inertLoadPcs;
++    bool inertLoad(std::uint32_t pc) const { return std::find(inertLoadPcs.begin(), inertLoadPcs.end(), pc) != inertLoadPcs.end(); }
+     IrBuilder ir;
+     IrBlock& block;
+     IrU1 instructionBranchCondition;
+diff --git a/core/shader/recompiler/Translation/src/InstructionTranslator.cpp b/core/shader/recompiler/Translation/src/InstructionTranslator.cpp
+index 4ba4522c14..0e416fa9d7 100644
+--- a/core/shader/recompiler/Translation/src/InstructionTranslator.cpp
++++ b/core/shader/recompiler/Translation/src/InstructionTranslator.cpp
+@@ -694,6 +694,7 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
+         context.SetFloatMode(options.floatMode);
+         context.SetNativeFloat16(options.nativeFloat16, options.nativeFloat16Fma, options.float16HostNans);
+         context.SetNativeInteger16(options.nativeInteger16);
++        context.SetInertLoadPcs(options.inertLoadPcs);
+         context.SetFloat32DenormPreserve(options.float32DenormPreserve);
+         context.SetFloat32FlushToZero(options.float32FlushToZero);
+         context.SetFloat32FlushDeclared(options.float32FlushDeclared);
+diff --git a/core/shader/recompiler/Translation/src/MemoryInstructions/BufferInstructions.cpp b/core/shader/recompiler/Translation/src/MemoryInstructions/BufferInstructions.cpp
+index 07c6f9698b..0898915d32 100644
+--- a/core/shader/recompiler/Translation/src/MemoryInstructions/BufferInstructions.cpp
++++ b/core/shader/recompiler/Translation/src/MemoryInstructions/BufferInstructions.cpp
+@@ -33,6 +33,9 @@ MemoryInfo bufferMemoryInfoFromInstruction(const RdnaInstruction& inst) {
+ }
+ 
+ bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
++    // A load through a TYPE 2/3 V# (GuestContext::inertLoadPcs): measured on a PS5 it leaves the
++    // destination VGPRs unchanged and does not fault, so nothing is emitted.
++    if (!inst.lds && inertLoad(inst.programCounter)) return true;
+     MemoryInfo memory = bufferMemoryInfoFromInstruction(inst);
+     memory.coherent = inst.glc || inst.dlc;
+     IrOpcode opcode;
+@@ -100,6 +103,7 @@ bool TranslationContext::bufferLoad(const RdnaInstruction& inst) {
+ }
+ 
+ bool TranslationContext::bufferLoadFormatD16(const RdnaInstruction& inst) {
++    if (inertLoad(inst.programCounter)) return true;
+     MemoryInfo memory = bufferMemoryInfoFromInstruction(inst);
+     memory.coherent = inst.glc || inst.dlc;
+     memory.d16 = true;
