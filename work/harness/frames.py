@@ -2,7 +2,7 @@ import re,sys
 for f in sys.argv[1:]:
     t=0;on=False;pts=[]
     for l in open(f,errors='replace'):
-        if re.search(r'\(1[67]\d{3} textures',l): on=True
+        if re.search(r'\(1[67]\d{3} textures',l) or (l.startswith('[draws]') and int(l.split()[1])>=700): on=True
         m=re.match(r'\[gpu\] worker at (\d+) s',l)
         if m: t=int(m[1])
         m=re.match(r'\[texture-cache\] \(10 s\).*frame (\d+)',l)

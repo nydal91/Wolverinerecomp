@@ -3,7 +3,7 @@ import re,sys
 for f in sys.argv[1:]:
     on=False;n=ms=bind=look=res=b=bn=0;w=0
     for l in open(f,errors='replace'):
-        if re.search(r'\(1[67]\d{3} textures',l): on=True
+        if re.search(r'\(1[67]\d{3} textures',l) or (l.startswith('[draws]') and int(l.split()[1])>=700): on=True
         if on and l.startswith('[draws]'):
             g=lambda p:float(re.search(p,l).group(1))
             c=g(r'^\[draws\] (\d+) draws'); 

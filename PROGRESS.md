@@ -361,6 +361,136 @@ What it gave us, and what it did not:
   a real clear must clear it). Remaining: fast-passed 103 s, walk 68 s, prologue 19 s.
   Deployed: `work/libSceAgcDriver.prx.20261125-stalealias` (skip off unless the variable is set).
 
+### 2026-11-26 — GPU-resident guest buffers (region heap mirrors)
+
+- Draw builds that had to copy a guest buffer through the CPU (no host import: the import budget is
+  full) were never cached, so the same sets were rebuilt over and over. Such a region (>= 64 KiB,
+  not written by the build) is now served by a **heap mirror**: the existing device-local copy
+  (`ResidentBuffer`) that the address-based path already keeps current per 64 KiB block from the
+  write tracking. Whole registered range up to 64 MiB, else a 2 MiB-rounded window.
+  `GuestBufferMemory::bindRegionMirror`, `RegionMirrorUse`, `RefreshRegionMirrors`.
+- The build is then reusable: `DirectRegions` lists such regions and `ShaderResources` keeps them;
+  every hit (cache or recipe, both through `MovedReadOnlyBuffers`) first flushes pending GPU writes
+  over each region, collects it, and refreshes the mirror only when the region changed since it
+  was last proven (84% of hits skip). The changed blocks reach the GPU through staging copies in
+  submission order. A replaced mirror refuses the hit (never seen: 0 stale).
+- Off switches: `APS5_NO_REGION_HEAP_MIRROR=1`, `APS5_NO_REGION_MIRROR_FAST=1`.
+- `[region-mirror]` line (profiling) counts binds, refusals, refreshes, unchanged hits.
+- Measured with `work/harness/fps.py` (frames in fixed spans after the level load; one run each):
+
+  | run | settings | 600 s | 900 s | 1200 s (s/frame) |
+  |---|---|---|---|---|
+  | stale1 | before | 12.2 | 13.0 | 13.5 |
+  | mirror1 | mirrors, full refresh on every hit | 11.5 | 13.2 | 13.3 |
+  | mirror2 | + unchanged fast path | 11.8 | 12.7 | 13.0 |
+  | mirror3 | + `APS5_RESOURCE_CACHE_TABLE_ELEMENTS=524288` | 10.3 | 11.5 | 12.1 |
+
+  With the mirrors the table budget matters (the sets now get inserted, and 17k-element tables
+  filled the 65,536-element budget). Heap mirrors hold ~3.8 GiB of VRAM, as before (the
+  address-based path already kept the same mirrors).
+- All three mirror runs hit the multisample-depth crash at ~1920-1934 s (now reproducible).
+
+### 2026-11-26 — multisample depth crash: stencil plane fill on a target without HTILE
+
+- The crashing surface (1024x1024, 4 samples, D32S8, no HTILE) is a "uniform plane" target whose
+  plane list is {depth, stencil}. The game fills the stencil plane with 1 (0x01010101). Fills are
+  turned into native stencil clears by `NoteDepthMetadataFill` + `CheckCurrent`, but both
+  hard-coded the stencil plane at index 2 (the HTILE layout), so the fill was never recognised and
+  `CheckCurrent` aborted ("guest writes over native multisample depth are not implemented").
+- Fix: `StencilPlaneIndex()` (1 for uniform-plane targets) and `StencilFillTracked()`;
+  `APS5_NO_UNIFORM_STENCIL_FILL=1` restores the old behaviour.
+- The game also fills the whole 16 MiB **depth** plane with 1.0 (`[depth] fill` log line). That
+  is now replayed as a native depth clear the same way (`depthPlaneClear*` in `DepthSurface`).
+- Caution: the first stencil-only test (`stencil1`) survived only because the `[depth] state`
+  diagnostic read the planes (flushing pending writes) before the final check. The check is now
+  decided before the diagnostic (`planesUnchanged`); `depth1` then crashed on the depth fill as
+  expected, and `depth2` (both fills handled) ran the full 2400 s with no diagnostic and a normal
+  picture after the old crash point.
+- `ResourceCache::TableElementBudget()` default raised to 524,288 (from 65,536); docs updated.
+
+  | run | 600 s | 900 s | 1200 s (s/frame) | end |
+  |---|---|---|---|---|
+  | stale1 (before today) | 12.2 | 13.0 | 13.5 | crash 1907 s |
+  | mirror3 | 10.3 | 11.5 | 12.1 | crash 1934 s |
+  | depth2 (all of today's changes) | 10.2 | 11.7 | 12.6 | ran 2400 s |
+
+- Deployed: `work/libSceAgcDriver.prx.20261126-final` (= depth2 + the new table default).
+
+## Where the frame time goes (2026-11-26, final1 at ~1200 s)
+
+- The game's render thread spins at 100% in `PushBuffer::WaitForFrame` (pause loop waiting for the
+  GPU to finish an older frame), so the game is waiting on the driver, not the other way round.
+- Per draw packet (6130 us): recompile 2853, GPU-mutex lock wait 1943, vectors 595,
+  Graphics::Draw 483. `draw-commit` is starved (cond_wait), `qworker 0x0` runs SPIR-V
+  specialization (`materializeDrawStage` -> `SpecializeSpirv`).
+- The recompile result memo (`APS5_RESULT_MEMO_MB`, default 256) thrashes: ~1000 results trimmed
+  and ~300 misses per 10 s at 10-13 ms each (~4 s of every 10 s). Trim is LRU to 75%, so it is a
+  capacity problem. Test in progress: `memo1` with `APS5_RESULT_MEMO_MB=1024`.
+- Next: GPU-mutex holds by the draw site (23 holds, 1122 ms per 10 s, max 381 ms) and the compute
+  queue's storage-texture write-backs.
+
+### 2026-11-29 — result memo capacity is not the limit; the GPU mutex is
+
+- Found: a memo'd result inserted in both the exact and the masked table was counted twice
+  (`resultBytes` added per entry), so the 256 MiB budget held ~128 MiB. A one-count fix (sibling
+  link, bytes handed over on drop) passed `agc_shader_result_memo_*` but was REVERTED: memo2
+  (`APS5_RESULT_MEMO_MB=640`, old accounting = ~320 MiB real) cut misses 10.8k -> 3.8k per 300 s
+  and frame time did not improve (12.0 / 14.1 / 15.0 s/frame vs final1 11.5 / 12.5 / 13.0; a
+  driver build ran during memo2, one run each). Backup of the fix: `work/Recompiler.cpp.bak-memocount`
+  is the PRE-fix file; the fix itself was not kept.
+- Why: in final1 the draw thread holds the global GPU mutex for **6.1 s of every 10 s** (lookup +
+  resource bindings under the lock) and the compute queue holds it 2.5 s (indirect 1.75 s, max
+  409 ms); each waits ~1.8-2.5 s per 10 s behind the other. ~85% of wall time is serialized under
+  one lock; misses are paid while the other queue holds it. perf: driver threads ~45% busy, the
+  game render thread spins in `PushBuffer::WaitForFrame`.
+- Conclusion: further gains need less work under `GuestMemory::GpuMutex()` in the draw path
+  (`Draw.cpp` `lockForDraw` is taken before lookup/resources) or running lookup/resource builds
+  unlocked — the deep change already noted on 2026-11-20.
+
+### 2026-11-29 (cont.) — memory experiments; same-day baseline matters
+
+- Same-day baseline base3 (20261126-final driver): 13.0 / 14.8 / 16.0 s/frame, peak game anon+swap
+  10.37 GB — ~15% slower than final1 on 11-26 (machine state). Compare today's runs with base3 only.
+- hostcopy1 `APS5_STORAGE_HOST_COPY_MIB=512`: copies were only ~0.6 GB; peak -0.2 GB, 15.8 / 17.6 /
+  18.8 s/frame = REJECTED.
+- Allocation tracer `work/harness/allocsites.gdb.py` (gdb on `mi_page_fresh_alloc`, blocks >= 256 KiB):
+  ~40 GB of large blocks per 90 s of gameplay, top `SpecializeSpirv` 13.7 GB (specialized modules hold
+  SPIR-V weakly, so ~80 rebuilds/s), then image-table resolve, `ShaderInvocation` copies,
+  `captureValidation`. This is churn, not retention.
+- `APS5_KEEP_SPECIALIZED_SPIRV_MB` (new, Recompiler.cpp `keepSpecializedSpirv`, CLOCK-swept keep-alive;
+  default 0 = off): at 256, rebuilds ~800 -> ~1 per 10 s and memo Populate 8-13 -> 3-7 ms, but spirv1
+  13.3 / 15.5 / 16.2 s/frame and peak 10.49 GB = neutral vs base3. Tests: agc_shader_layer_specialization_kept.
+  Build: `work/libSceAgcDriver.prx.20261129-spirvkeep` (default 256 there; source now defaults to 0).
+- `work/harness/heapsample.py PID N`: classifies resident heap pages (gameplay: 3.1 GB resident + 5.5 GB
+  swapped; ~50% of resident is zero / mostly zero).
+- plan1 `APS5_RESOURCE_PLAN_MB=256` (plans held 944 -> <=256 MiB, 35-200 reloads per 10 s): run in
+  progress at the pause; result not yet read (`work/harness/plan1`).
+- Deployed: `20261126-final` (unchanged).
+
+### 2026-11-26 — why gameplay draws rebuild their resources (diagnosis, no speed-up yet)
+
+- After the stale-alias skip, the largest draw cost is resource **builds**: in `stale1` 43k of
+  163k gameplay draws built new descriptor sets at ~11 ms each (~480 s of ~740 s draw time).
+  `work/harness/phases.py` sums the [draws] phases.
+- 34k of the misses were "same key": the set had been built before but was not in the cache.
+  New `APS5_PROFILE_DRAW` instrumentation records each key's last fate
+  (`ResourceCache::Fate`, "same key by last fate" in the miss churn line). Result: almost all are
+  **never inserted**, because `noteReusable` finds a guest region **copied through the CPU**
+  (`GuestBufferMemory::DirectRegions` refusal 3; `[cpu-region]` lines list them).
+- Draw builds that miss copy big read-only buffers: typically 8 MiB + 20 MiB (29 MB per build),
+  sometimes a 260 MB one. They are copied because they have no host import: the import budget is
+  full (4616 of 4250 MiB pinned, ~470k imports refused).
+- Tried, all rejected:
+  - `APS5_RESOURCE_CACHE_TABLE_ELEMENTS=1048576`: no change (budget was not the cause).
+  - `APS5_HOST_IMPORT_MIB=7000`: device lost at a sparse dma-buf bind after 10 s.
+  - `APS5_HOST_IMPORT_MIB=5200`: budget fills again, free RAM ~0.7 GB, 40 ms/draw (much worse).
+  - Reusing builds whose copied regions are small (<= 64 KiB) with a fresh snapshot per use:
+    implemented, but gameplay misses all carry the big copies, so it never applied; reverted
+    (source in `work/*.bak-copiedreuse` is the pre-change state).
+- Next real fix: keep these large read-only guest buffers resident on the GPU (device copy kept
+  current by write tracking, as Kyty does) instead of host imports or per-build CPU copies.
+- Deployed: `work/libSceAgcDriver.prx.20261126-diag` (stale-alias build + profiling-only diagnostics).
+
 ## Dump facts
 
 - `eboot.bin`: PS5 SELF (magic `0xEEF51454`), 192,387,018 bytes; segments plaintext →
